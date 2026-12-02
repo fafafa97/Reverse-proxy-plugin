@@ -1,0 +1,131 @@
+//! HTTP compact-endpoint guard and standardized HTTP 409 conflict builders.
+
+use gateway_plugin_sdk::{
+    PluginFault,
+    call::{
+        middleware::{MiddlewareBodyFrame, MiddlewareBodyFraming, MiddlewareHeader},
+        policy::{RetryDecision, RetryDecisionRequest},
+    },
+    client::{
+        HttpBody, HttpCall, HttpResponse, MiddlewareBody, MiddlewareResponse, RequestCall,
+        TypedCall, TypedReply,
+    },
+};
+use serde_json::{Value, json};
+
+use crate::config::CompactPolicy;
+
+const COMPACT_ERROR: &[u8] = br#"{"error":{"message":"Standalone /responses/compact is disabled by cpr.session-isolator to prevent cross-account encrypted state leakage; send full conversation input instead.","type":"conflict_error","code":"compact_endpoint_isolated"}}"#;
+
+/// Match origin-form or absolute-form `/responses/compact` and `/v1/responses/compact` URIs.
+#[must_use]
+pub fn is_compact_uri(uri: &str) -> bool {
+    let target = uri.split('?').next().unwrap_or_default();
+    let path = if let Some((scheme, rest)) = target.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        rest.find('/').map_or("/", |index| &rest[index..])
+    } else {
+        target
+    };
+    matches!(
+        path.trim_end_matches('/'),
+        "/responses/compact" | "/v1/responses/compact"
+    )
+}
+
+/// Block standalone `/responses/compact` at the HTTP stage when configured to reject.
+///
+/// # Errors
+///
+/// Propagates downstream HTTP middleware errors on forwarded non-compact requests.
+pub async fn compact_guard_with_policy(
+    mut call: HttpCall,
+    policy: CompactPolicy,
+    trust_client_key_isolation: bool,
+) -> Result<HttpResponse, PluginFault> {
+    if !is_compact_uri(&call.request.uri)
+        || (policy == CompactPolicy::AllowSameOwner && trust_client_key_isolation)
+    {
+        return call.next.run(call.request).await;
+    }
+    let _ = call.request.body.close().await;
+    let mut response = HttpResponse::new(409, HttpBody::from_bytes(COMPACT_ERROR.to_vec()));
+    response.version = call.request.version;
+    response.headers.push(MiddlewareHeader {
+        name: "content-type".into(),
+        value: b"application/json".to_vec(),
+    });
+    Ok(response)
+}
+
+/// Default strict compact guard (`CompactPolicy::Reject`).
+///
+/// # Errors
+///
+/// Propagates downstream HTTP middleware errors on forwarded non-compact requests.
+pub async fn compact_guard(call: HttpCall) -> Result<HttpResponse, PluginFault> {
+    compact_guard_with_policy(call, CompactPolicy::Reject, true).await
+}
+
+/// Build a direct HTTP 409 Conflict `MiddlewareResponse` without calling downstream `next`.
+#[must_use]
+pub fn conflict_response(protocol: String, reason: &str, message: &str) -> MiddlewareResponse {
+    let error = json!({
+        "error": {
+            "type": "conflict_error",
+            "code": "history_required_for_account_switch",
+            "message": message,
+            "param": reason,
+        }
+    });
+    MiddlewareResponse::direct(
+        protocol,
+        409,
+        vec![MiddlewareHeader {
+            name: "content-type".into(),
+            value: b"application/json".to_vec(),
+        }],
+        MiddlewareBody::from_frames(
+            MiddlewareBodyFraming::JsonDocument,
+            vec![MiddlewareBodyFrame::new(
+                error.to_string().into_bytes(),
+                true,
+            )],
+        ),
+    )
+}
+
+/// Strict conservative retry helper that always stops retries.
+///
+/// # Errors
+///
+/// Never fails.
+pub async fn stop_unverified_retry(
+    _: TypedCall<RetryDecisionRequest>,
+) -> Result<TypedReply<RetryDecision>, PluginFault> {
+    Ok(TypedReply::new(RetryDecision::Stop))
+}
+
+/// Explicit rejection helper when session ownership cannot be verified.
+#[must_use]
+pub fn reject_unverified_attempt(call: RequestCall) -> MiddlewareResponse {
+    let head = &call.request.head;
+    let reason = if head.protocol != "openai" || head.body_omitted {
+        "owner_confirmation_required"
+    } else if call.request.body.len() > 16 * 1024 * 1024 {
+        "history_too_large"
+    } else {
+        match serde_json::from_slice::<Value>(&call.request.body) {
+            Err(_) => "invalid_history_json",
+            Ok(value) => crate::history::check_portability(&value)
+                .err()
+                .map_or("owner_confirmation_required", |error| error.code()),
+        }
+    };
+    conflict_response(
+        call.request.head.protocol,
+        reason,
+        "Session ownership could not be verified; request not forwarded.",
+    )
+}

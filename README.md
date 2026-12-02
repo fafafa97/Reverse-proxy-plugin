@@ -1,199 +1,123 @@
 # Reverse-Proxy Session Isolator Plugin (`cpr.session-isolator`)
 
-面向 `codex-proxy-rs`（CPR）网关的**零宿主侵入、双模式通用跨账号会话隔离与无损新建对话插件**设计规范。
+面向 `codex-proxy-rs`（CPR）网关的**零宿主侵入、双模式通用跨账号会话隔离与无损新建对话插件**。
 
-本仓库提供经过三轮双模型对抗式设计与契约审计（Blind Design → Pure-Plugin Peer Review → R3 Contract & Edge-Case Audit）收敛的完整插件架构、全字段洗净规范、状态机与验收测试矩阵。
-
----
-
-## 1. 解决什么核心痛点？
-
-当反向代理网关上游挂载多个 OpenAI / Codex 账号时——无论是**多活轮转号池（Rotating Multi-Account Pool）**还是**多人拼车单活静态换号（Shared Single-Active Cutover）**——只要客户端（Codex CLI / IDE / SDK）拿着一个正在进行的“旧对话”落到了**另一个上游账号**（或原槽位更换了新账号凭据），直接转发原始报文会触发两类严重问题：
-
-1. **跨账号协议冲突与密文剥离报错**：
-   - 客户端请求头携带旧账号见过的 `session-id`、`thread-id`、`x-client-request-id`、`x-codex-turn-state`；
-   - 请求体携带旧账号的 `prompt_cache_key`、`previous_response_id`，以及由**旧账号私钥/组织域签发的加密块**（`reasoning.encrypted_content`、`compaction`、函数加密参数、`tool_results` sidecar）和服务端对象 ID（`msg_...`、`fc_...`、`file_...`）；
-   - 新账号收到后会触发 `input_transformations: reason = "organization_mismatch" | "end_user_mismatch"`、续接 404 错误或跨账号会话链关联。
-2. **粗暴全删导致新账号 Prompt Cache 碎裂**：
-   - 如果无脑在每一轮把所有 `reasoning` 块与会话 ID 全部随机化，换到新账号后的第 2、3、4… 轮不仅丢失工具调用思考链，还会打碎新账号的共享前缀缓存。
-
-**本插件的核心目标**：**不修改网关宿主一行源码**，纯通过 `gateway-plugin-sdk` 插件机制，在账号未变时保持本代会话亲和与前缀稳定；一旦发生账号或凭据版本切换，**将旧对话在协议层彻底洗净并重构为新账号上的“全新首轮对话”**，且从新账号的第 2 轮起继续保持确定性前缀复用。
+兼容 **多活轮转号池（Rotating Multi-Account Pool）** 与 **多人拼车单活共享号（Shared Single-Active Cutover）** 两种主流部署拓扑：同一账号与凭据未变化时保持当前代次 `UUIDv7` 稳定以完整命中上游 Prompt Cache；一旦发生账号切换或同账号凭据原地更换，自动将协议状态净化重构为新账号上的「全新第 1 轮对话」，并对不可移植的残缺续接请求在网关本地零出站拦截。
 
 ---
 
-## 2. 系统全景架构图
+## 1. 快速安装指南
 
-### 2.1 全景模块与数据流图
+> **重要说明**：CPR 插件后台只接受 `cpr-plugin package` 生成的预编译平台发行包（`.tar.gz`），**不支持上传 GitHub 源码 `Download ZIP`**。请使用以下任一标准方式安装：
+
+### 方式一：从 GitHub Release 在线安装（推荐）
+1. 打开 CPR 管理后台 -> **插件管理** -> **安装插件** -> 选择 **GitHub Release**。
+2. 仓库地址填写：`fafafa97/Reverse-proxy-plugin`（标签留空默认获取最新稳定版 `v0.1.0`，也可手动指定 `v0.1.0`）。
+3. 在查询出的发行资产列表中，选择与你运行 CPR 的机器一致的目标架构包并确认安装。
+4. 安装完成后，由于所有配置项均内置安全默认值，CPR 会**自动创建并启用默认实例**（无需额外手工建绑定）。
+
+### 方式二：下载预编译 `.tar.gz` 本地上传安装
+1. 前往本仓库 [Releases](https://github.com/fafafa97/Reverse-proxy-plugin/releases) 页面，下载对应架构的 `.tar.gz` 文件（**不要解压**）：
+   - Linux x86_64 / Docker 容器：`cpr.session-isolator-0.1.0-x86_64-unknown-linux-gnu.tar.gz`
+   - Linux ARM64 / Docker 容器：`cpr.session-isolator-0.1.0-aarch64-unknown-linux-gnu.tar.gz`
+   - macOS Apple Silicon：`cpr.session-isolator-0.1.0-aarch64-apple-darwin.tar.gz`
+2. 打开 CPR 管理后台 -> **插件管理** -> **本地上传插件包**，选择刚下载的 `.tar.gz` 完成校验与启用。
+
+---
+
+## 2. 版本与平台兼容矩阵
+
+本插件基于 `gateway-plugin-sdk`（RPC `protocolVersion = 7`，`manifestVersion = 2`）构建，声明四项核心能力（`middleware v6`、`retry_policy v2`、`observer v2`、`maintenance v1`），不耦合宿主调度器小版本差异，从而以**单一版本包通吃 `v3.33.0` 至最新 `v3.61.x+` 全系列宿主**：
+
+| 维度 | 支持范围 | 说明 |
+| --- | --- | --- |
+| **CPR 宿主版本** | `>=3.33.0, <4.0.0` | 覆盖 `v3.33.0` 至 `v3.61.1+` 全部 `protocolVersion = 7` 发行版 |
+| **Linux x86_64** | `x86_64-unknown-linux-gnu` | 基于 Ubuntu 22.04 (`glibc 2.35`) 构建，兼容 Debian 12 / Ubuntu 22.04+ / 官方 Docker 镜像 |
+| **Linux ARM64** | `aarch64-unknown-linux-gnu` | 兼容 ARM64 云主机与容器环境 |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` | 兼容 M1 / M2 / M3 / M4 macOS 原生部署 |
+
+---
+
+## 3. 解决什么核心痛点？
+
+当反向代理网关上游挂载 OpenAI / Codex 账号时，只要客户端（Codex CLI / IDE / SDK）拿着正在进行的对话落到**另一个上游账号**（或管理员**原地替换了失效账号的凭据**），直接转发原始报文会触发两类故障：
+
+1. **跨账号加密态与服务端引用冲突**：
+   - 请求体携带旧账号签发的 `previous_response_id`、`conversation`、`reasoning.encrypted_content`、`compaction`、`internal_chat_message_metadata_passthrough`、条目级服务端 ID（`rs_*` / `msg_*` / `fc_*`）及请求头 `x-codex-turn-state`；
+   - 新账号收到后直接触发 `organization_mismatch` / `400 Bad Request` / `404 Not Found`。
+2. **粗暴全剥导致同账号 Prompt Cache 碎裂**：
+   - 若不区分归属、每轮都随机化会话 ID 并剥离 `reasoning`，同账号正常续聊的第 2、3、4... 轮将丢失工具链推理上下文并打碎前缀缓存。
+
+**本插件的处理原则**：
+- **同账号 + 同凭据版本**：保持当前代次的 `UUIDv7` 与 `prompt_cache_key` 恒定，原样保留同号 `reasoning.encrypted_content` 与续接状态，**零缓存损耗**；
+- **换账号 / 原地换凭据 / `A -> B -> A` 回切**：推进 `epoch + 1` 并分配全新随机 `UUIDv7`（绝不复活旧代 UUID），对请求头与 JSON（含 `gzip` 压缩体及 WebSocket `response.create` 帧）执行白名单净室清洗；若请求缺失完整可移植历史（如仅带旧 `previous_response_id` 增量），直接在本地返回 `409 Conflict`（**0 字节出站**），促使客户端自动补发完整 `input[]`。
+
+---
+
+## 4. 系统架构与决策流程视图
+
+### 4.1 全景模块与数据流图
 
 ![系统全景架构图](./docs/assets/architecture.svg)
 
-<details>
-<summary>展开查看 Mermaid 源码</summary>
-
-```mermaid
-flowchart TD
-    subgraph Clients["下游客户端层"]
-        C_HTTP["HTTP JSON / SSE 客户端 (POST /v1/responses)"]
-        C_WS["WebSocket 客户端 (Full / Delta / Prewarm)"]
-    end
-
-    subgraph Plugin["codex-proxy-rs 宿主 + cpr.session-isolator 插件"]
-        IN_HTTP["1a. middleware v5: http (入口边界检查 / 禁用独立 compact)"]
-        IN_WS["1b. middleware v5: websocket (逐消息识别预热与控制帧)"]
-        REQ["2. middleware v5: request (提取租户 Locator / 执行完整性门禁 PortabilityGate)"]
-        SCHED["3. scheduler v3 (原号健康则 Pick 粘性锁死 / 耗尽且有备选号则切新号 / 单活无备选保留原号)"]
-        ATT["4. middleware v5: attempt + retry_policy v2 (AdapterCoverageGate 防漏回原生 / 半截流中断强制 Stop)"]
-        ADAPTER["5. upstream_adapter v3: execute (核验实租 account_id + cred_rev / 两阶段 CAS / 白名单正向重建报文)"]
-        LEDGER["host.state: ledger (b00..bff 256 分桶槽 / 8 MiB 闭合配额 / 零明文落盘)"]
-        OBS["异步旁路: observer v2 (request_completed 终态对账)"]
-        MAINT["独立定时: maintenance v1 (轮询 b00..bff 回收过期已完成记录)"]
-    end
-
-    subgraph Upstream["上游 OpenAI 账号层"]
-        U_A["账号 A ($500) - 独立连接与 UUID_E1"]
-        U_B["账号 B ($500) - 独立连接与 UUID_E2"]
-    end
-
-    C_HTTP --> IN_HTTP
-    C_WS --> IN_WS
-    IN_HTTP --> REQ
-    IN_WS --> REQ
-    REQ --> SCHED
-    SCHED --> ATT
-    ATT --> ADAPTER
-    REQ -.->|"读取上次归属"| LEDGER
-    ADAPTER -->|"发前 Possible 预占 / 终态 Committed 提交"| LEDGER
-    OBS -.->|"终态核对"| LEDGER
-    MAINT -.->|"跳过在途项并回收过期项"| LEDGER
-    ADAPTER -->|"同代续聊 (Now == Old)"| U_A
-    ADAPTER -->|"换代新建对话 (Now != Old, epoch+1)"| U_B
-```
-
-</details>
-
-### 2.2 五分支请求决策流程图
+### 4.2 五分支请求决策流程图
 
 ![五分支请求决策流程图](./docs/assets/decision-flow.svg)
 
-<details>
-<summary>展开查看 Mermaid 源码</summary>
-
-```mermaid
-flowchart TD
-    S["收到受管请求"] --> G1{"是否为独立 compact 或未覆盖端点?"}
-    G1 -->|"是"| R_DENY["直接拒绝 (0 次出站, 严防落回原生)"]
-    G1 -->|"否"| G2{"是否为原连接有效 ConnectionLocal 续接?"}
-
-    G2 -->|"是 (分支 B: 同号原连接续聊)"| CONT_WS["保持 epoch 与本代 UUID 不变 / 复用原连接继续对话"]
-    G2 -->|"否 (首次 / 换号 / 断连重建)"| GATE{"PortabilityGate: 是否具备完整可移植历史?"}
-
-    GATE -->|"否 (裸 delta / 旧 compact 密文 / 异源 file_id)"| R_409["返回 409 history_required 或 attachment_required (新号 0 次出站)"]
-    GATE -->|"是"| OWN{"对比账本旧归属 Old 与实租 Now (account_id + cred_rev)"}
-
-    OWN -->|"首次出现 (分支 A)"| NEW_E1["建 epoch=1 + 全新随机 UUID_E1 / 剥离外来密文与客户端环境头 / 发起纯净首轮"]
-    OWN -->|"Now == Old (分支 C: 同号断连重建)"| REBUILD_SAME["保持 epoch 与 UUID_E 不变 / 保留本代白名单密文重连发送"]
-    OWN -->|"Now != Old (分支 D: 轮转切号 / 拼车换新号 / A-B-A)"| ROLLOVER["推进 epoch+1 + 全新随机 UUID_New / 清空密文白名单 / 正向构造新账号首轮对话"]
-```
-
-</details>
-
-### 2.3 终端直读版数据流与五分支决策树
+### 4.3 四阶段洋葱链与双阶段账本分工
 
 ```text
-收到受管请求
+收到客户端请求
   │
-  ├─ 1. [入口边界检查] 独立 /responses/compact 或未知旁路端点 ──▶ 直接拒绝（0 次出站，防静默回退原生）
+  ├─▶ [1. Stage::Http] 独立 /v1/responses/compact 守门
+  │     └─ 默认 compactPolicy="reject" 时关闭上传流并返回 409 Conflict（0 字节出站）
   │
-  ├─ 2. [身份与完整性门禁 PortabilityGate]（首次、换号、断连重建均必过此门！）
-  │     • 若为共享不可信 Key 模式且无独立认证子身份 ──▶ 降级为一次性自包含请求（不跨轮读旧状态）
-  │     • 若非原连接有效续接，检查是否具备完整可移植历史（无裸 previous_response_id delta、
-  │       无孤立旧 compact 密文、无异源 file_id / item_reference、工具调用成对闭合）：
-  │       └─ 不满足 ──▶ 本地终止并返回 409 history_required / attachment_required（新号 0 次出站）
+  ├─▶ [2. Stage::Request] 会话键提取 + PortabilityGate 可移植性预检
+  │     └─ 识别 session-id / thread-id / prompt_cache_key，检查是否依赖旧号专属状态
   │
-  ├─ 3. [自适应选号 + 实租凭据核验] 对比账本 Old=(Acct_Old, Rev_Old) 与实选 Now=(Acct_Now, Rev_Now)
-  │     │
-  │     ├──▶ 【分支 A：首次出现】
-  │     │      分配全新 incarnation_nonce 与随机 UUID_E1（epoch=1，白名单为空），
-  │     │      发前 CAS 标 Possible，剥离首包一切外来密文与客户端本地指纹头，发起纯净首轮。
-  │     │
-  │     ├──▶ 【分支 B：同会话 + 同 (account_id, cred_rev) + 原连接续接有效】
-  │     │      保持 epoch 与 UUID_E 不变，剔除历史旧代密文，保留本代白名单密文继续对话。
-  │     │
-  │     ├──▶ 【分支 C：同会话 + 同 (account_id, cred_rev)，但原上游连接已断开/淘汰】
-  │     │      保持 epoch 与 UUID_E 不变，通过 PortabilityGate 后以含本代白名单密文的完整历史重连发送。
-  │     │
-  │     └──▶ 【分支 D：同会话，但 (account_id, cred_rev) 发生改变！（轮转切号 / 拼车换新号 / A→B→A）】
-  │            推进 epoch = old + 1（哪怕切回老号 A 也绝不复用旧 epoch！），
-  │            生成全新随机 UUID_E_New，清空密文白名单，不附带任何旧 continuation，
-  │            将完整可见消息与闭合工具对按白名单正向构造为【新账号的第 1 轮全新对话】发出！
+  ├─▶ [3. Stage::Attempt] 解析目标账号 (account_id, credential_fingerprint) + 256 桶 CAS 预占
+  │     ├─ 分支 A（首次出现且历史完整）──────▶ 分配 epoch=1 + 新随机 UUIDv7，CAS 写 in_flight，净室清洗
+  │     ├─ 分支 B（同号同凭据无冲突）────────▶ 保持当前 epoch + UUIDv7 不变，100% 命中同号缓存
+  │     ├─ 分支 D（切号 / 换凭据 / A->B->A）─▶ 推进 epoch+1 + 新随机 UUIDv7，白名单剥离旧号加密态与旧 ID
+  │     └─ 分支 E（需切代但历史残缺不可移植）─▶ 本地直接返回 409 Conflict（新账号 0 字节出站）
   │
-  └─ 4. [流中异常门禁] 一旦进入 Possible / 已发出半截流后中断 ──▶ retry_policy 强制 Stop，绝不跨号拼流。
+  ├─▶ [4. Stage::Outbound] 最终传输层清洗防线（HTTP 明文 / gzip / WebSocket response.create）
+  │     └─ 确保 Provider 序列化或 Chat->Responses 转换后的最终出站字节与握手头严格对齐当前代次
+  │
+  └─▶ [5. Observer + RetryPolicy + Maintenance]
+        ├─ RequestCompleted：成功则 CAS 提交 active_owner；NotSent 失败回滚预占；不确定失败标记待重建
+        ├─ RetryPolicy：429 / 401 / 403 / 已发送 / carpool_single 一律 Stop，尊重上游限流边界
+        └─ Maintenance (plugin.reconcile)：每轮扫描 32/256 分桶，执行 TTL 淘汰、悬挂修复与 32 KiB 容量控制
 ```
 
 ---
 
-## 3. 报文清洗前后对比（换号瞬间发生了什么？）
+## 5. 配置项参考（全部内置默认值，开箱即用）
 
-```text
-==================== 客户端发入的原始报文（带旧号 A 状态） ====================
-Headers:
-  session-id: 019ac000-aaaa-7000-...           <-- 账号 A 见过的会话 ID
-  thread-id:  019ac000-aaaa-7000-...           <-- 账号 A 见过的线程 ID
-  x-client-request-id: 019ac000-aaaa-7000-...  <-- 默认同 thread-id
-  x-codex-turn-state: ts_from_acct_A           <-- 账号 A 签发的回合粘性令牌
-  x-codex-installation-id: inst-local-001      <-- 客户端本机持久化安装 ID
-  x-codex-window-id: win-01                    <-- 客户端窗口 ID
-  x-codex-turn-metadata: {"session_id":...,"workspaces":{"git_url":...}}
-
-Body JSON:
-  {
-    "model": "gpt-6.2-sol",
-    "store": false,
-    "prompt_cache_key": "019ac000-aaaa-7000-...",
-    "previous_response_id": "resp_from_acct_A",
-    "client_metadata": { "x-codex-turn-state": "...", "installation_id": "...", "thread_id": "..." },
-    "tools": [ ... ],
-    "input": [
-      { "role": "developer", "content": "系统指令..." },
-      { "id": "msg_A1", "role": "user", "content": "洛杉矶天气" },
-      { "id": "rs_A1",  "type": "reasoning", "encrypted_content": "ENC_BY_A..." },
-      { "id": "fc_A1",  "type": "function_call", "call_id": "call_1", "name": "weather", "arguments": "{...}" },
-      { "type": "function_call_output", "call_id": "call_1", "output": "晴 22℃",
-        "internal_chat_message_metadata_passthrough": { "tool_results": ... } },
-      { "id": "msg_A2", "role": "assistant", "content": "今天洛杉矶晴，22℃。" },
-      { "role": "user", "content": "明天呢？" }
-    ]
-  }
-
-==================== 插件正向重构后发给【新账号 B】的报文 ====================
-Headers:
-  Authorization: Bearer <宿主注入的账号 B 凭据>
-  session-id: 019ac999-bbbb-7000-...           <-- 全新随机 UUID_E2（与旧号零关联）
-  thread-id:  019ac999-bbbb-7000-...           <-- 全新随机 UUID_E2
-  x-client-request-id: 019ac999-bbbb-7000-...  <-- 同步更新
-  (x-codex-turn-state / installation-id / window-id / turn-metadata 全部不转发)
-
-Body JSON:
-  {
-    "model": "gpt-6.2-sol",
-    "store": false,
-    "prompt_cache_key": "019ac999-bbbb-7000-...",
-    "tools": [ ... ],
-    "input": [
-      { "role": "developer", "content": "系统指令..." },
-      { "role": "user", "content": "洛杉矶天气" },
-      { "type": "function_call", "call_id": "call_1", "name": "weather", "arguments": "{...}" },
-      { "type": "function_call_output", "call_id": "call_1", "output": "晴 22℃" },
-      { "role": "assistant", "content": "今天洛杉矶晴，22℃。" },
-      { "role": "user", "content": "明天呢？" }
-    ]
-  }
-```
+| 配置键 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `mode` | `"auto" \| "pool_rotation" \| "carpool_single"` | `"auto"` | 运行拓扑模式：`carpool_single` 下禁用一切跨号故障转移重试 |
+| `trustClientKeyIsolation` | `boolean` | `true` | 下游是否按 Client API Key 隔离租户；设为 `false` 时每次请求强制独立会话且不共享跨轮账本 |
+| `compactPolicy` | `"reject" \| "allow_same_owner"` | `"reject"` | 是否在入口直接拦截独立 `/v1/responses/compact` 端点 |
+| `sessionTtlSeconds` | `integer` (`300..604800`) | `86400` | 空闲会话映射在分桶账本中的保留时长（秒） |
+| `maxSessionsPerBucket` | `integer` (`4..64`) | `32` | 单个分桶（共 256 桶，总上限 8,192 活跃会话）最大保留会话数 |
+| `preserveReasoningPlaintextSummary` | `boolean` | `true` | 预留推理摘要策略开关（换号时始终移除不可跨号重放的加密 `reasoning` 条目以避免上游 400） |
+| `credentialCacheTtlMs` | `integer` (`0..60000`) | `5000` | `host.auth.get_runtime` 非秘密凭据指纹的进程内缓存毫秒数 |
 
 ---
 
-## 4. 仓库目录结构
+## 6. 本地构建与测试
 
-- [`docs/architecture.md`](./docs/architecture.md)：完整工程实现规范（跨阶段关联契约、256 分桶两阶段 CAS 账本、双模自适应选号、白名单正向投影、流式编解码与验收矩阵）。
-- [`docs/peer-review-log.md`](./docs/peer-review-log.md)：三轮双模型独立设计、交叉互审与源码契约查漏的完整修正台账。
-- [`manifest/plugin.example.json`](./manifest/plugin.example.json)：符合 SDK `Manifest::from_author_slice` 配额与结构校验的作者清单模板。
+```bash
+# 1. 格式、严格 Clippy 与全套单元/RPC/子进程端到端测试（24 项）
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked
+
+# 2. 安装官方打包器并构建当前目标平台安装包
+cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git \
+  --rev cad1a9245e0442e01be334aaa808964dee105133 codex-proxy-plugin-cli
+bash scripts/package x86_64-unknown-linux-gnu
+```
+
+详细工程设计见 [docs/architecture.md](./docs/architecture.md)，多轮双模型评审与查漏记录见 [docs/peer-review-log.md](./docs/peer-review-log.md)，清单示例见 [manifest/plugin.example.json](./manifest/plugin.example.json)。

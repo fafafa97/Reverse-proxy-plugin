@@ -1,0 +1,219 @@
+{
+  "manifestVersion": 2,
+  "publisher": "cpr",
+  "name": "session-isolator",
+  "displayName": "会话换号隔离器",
+  "version": "0.1.0",
+  "description": "双模式通用跨账号会话隔离与无损新建对话插件（兼容多号轮转池与单号拼车切号）",
+  "license": "Apache-2.0",
+  "author": "fafafa97",
+  "engines": {
+    "codex-proxy-rs": ">=3.33.0, <4.0.0"
+  },
+  "main": "bin/session-isolator",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 6,
+      "stages": [
+        "http",
+        "request",
+        "attempt",
+        "outbound"
+      ],
+      "inputFormats": [
+        "openai"
+      ],
+      "outputFormats": [
+        "openai"
+      ]
+    },
+    "retry_policy": {
+      "version": 2
+    },
+    "observer": {
+      "version": 2
+    },
+    "maintenance": {
+      "version": 1
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "pool_rotation",
+          "carpool_single"
+        ],
+        "default": "auto"
+      },
+      "trustClientKeyIsolation": {
+        "type": "boolean",
+        "default": true
+      },
+      "compactPolicy": {
+        "type": "string",
+        "enum": [
+          "reject",
+          "allow_same_owner"
+        ],
+        "default": "reject"
+      },
+      "sessionTtlSeconds": {
+        "type": "integer",
+        "minimum": 300,
+        "maximum": 604800,
+        "default": 86400
+      },
+      "maxSessionsPerBucket": {
+        "type": "integer",
+        "minimum": 4,
+        "maximum": 64,
+        "default": 32
+      },
+      "preserveReasoningPlaintextSummary": {
+        "type": "boolean",
+        "default": true
+      },
+      "credentialCacheTtlMs": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 60000,
+        "default": 5000
+      }
+    }
+  },
+  "state": [
+    {
+      "namespace": "session_ledger",
+      "schemaVersion": 1,
+      "maximumRecords": 256,
+      "maximumBytes": 8388608,
+      "maximumValueBytes": 32768,
+      "migratesFrom": [],
+      "schema": {
+        "type": "object",
+        "required": [
+          "sessions"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "sessions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "incarnation_nonce",
+                "epoch",
+                "upstream_session_uuid",
+                "updated_at_ms"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "incarnation_nonce": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "active_owner": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "required": [
+                    "account_id",
+                    "credential_fingerprint"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "account_id": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "credential_fingerprint": {
+                      "type": "string",
+                      "maxLength": 128
+                    }
+                  }
+                },
+                "epoch": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "upstream_session_uuid": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36
+                },
+                "in_flight": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "required": [
+                    "request_id",
+                    "attempt_index",
+                    "target_owner",
+                    "candidate_epoch",
+                    "candidate_uuid",
+                    "started_at_ms"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "request_id": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "attempt_index": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "target_owner": {
+                      "type": "object",
+                      "required": [
+                        "account_id",
+                        "credential_fingerprint"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "account_id": {
+                          "type": "string",
+                          "maxLength": 128
+                        },
+                        "credential_fingerprint": {
+                          "type": "string",
+                          "maxLength": 128
+                        }
+                      }
+                    },
+                    "candidate_epoch": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "candidate_uuid": {
+                      "type": "string",
+                      "minLength": 36,
+                      "maxLength": 36
+                    },
+                    "started_at_ms": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "updated_at_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
