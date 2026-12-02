@@ -1,0 +1,84 @@
+{
+  "manifestVersion": 2,
+  "publisher": "cpr",
+  "name": "session-isolator",
+  "displayName": "Codex Session Isolator & Clean Rollover",
+  "version": "0.1.0",
+  "description": "Universal reverse-proxy plugin for isolating upstream Responses API conversation state across rotating multi-account pools and single-active account cutovers.",
+  "license": "Apache-2.0",
+  "engines": {
+    "codex-proxy-rs": ">=3.29.3"
+  },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 5,
+      "stages": ["http", "websocket", "request", "attempt"],
+      "inputFormats": ["openai"],
+      "outputFormats": ["openai"]
+    },
+    "scheduler": {
+      "version": 3
+    },
+    "upstream_adapter": {
+      "version": 3,
+      "inputFormats": ["openai"],
+      "outputFormats": ["openai"]
+    },
+    "retry_policy": {
+      "version": 2
+    },
+    "observer": {
+      "version": 2
+    },
+    "maintenance": {
+      "version": 1
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "required": ["enabled"],
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "quotaSwitchThresholdPercent": {
+        "type": "number",
+        "minimum": 80,
+        "maximum": 100,
+        "default": 99
+      },
+      "sharedUntrustedKeyMode": {
+        "type": "boolean",
+        "default": false
+      },
+      "compactPolicy": {
+        "type": "string",
+        "enum": ["reject"],
+        "default": "reject"
+      }
+    },
+    "additionalProperties": false
+  },
+  "secretFields": ["hmac_key"],
+  "state": [
+    {
+      "namespace": "ledger",
+      "schemaVersion": 1,
+      "maximumRecords": 256,
+      "maximumBytes": 8388608,
+      "maximumValueBytes": 32768,
+      "schema": {
+        "type": "object",
+        "required": ["format", "threads"],
+        "properties": {
+          "format": { "const": 1 },
+          "threads": { "type": "object" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+target/
+dist/
+*.cpr-plugin
+*.tar.gz
+*.zip
+.env
+*.private*
