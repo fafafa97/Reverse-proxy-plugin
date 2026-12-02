@@ -23,7 +23,12 @@
 
 ## 2. 系统全景架构图
 
-### 2.1 全景模块与数据流图（Mermaid）
+### 2.1 全景模块与数据流图
+
+![系统全景架构图](./docs/assets/architecture.svg)
+
+<details>
+<summary>展开查看 Mermaid 源码</summary>
 
 ```mermaid
 flowchart TD
@@ -64,7 +69,14 @@ flowchart TD
     ADAPTER -->|"换代新建对话 (Now != Old, epoch+1)"| U_B
 ```
 
-### 2.2 五分支请求决策流程图（Mermaid）
+</details>
+
+### 2.2 五分支请求决策流程图
+
+![五分支请求决策流程图](./docs/assets/decision-flow.svg)
+
+<details>
+<summary>展开查看 Mermaid 源码</summary>
 
 ```mermaid
 flowchart TD
@@ -82,6 +94,8 @@ flowchart TD
     OWN -->|"Now == Old (分支 C: 同号断连重建)"| REBUILD_SAME["保持 epoch 与 UUID_E 不变 / 保留本代白名单密文重连发送"]
     OWN -->|"Now != Old (分支 D: 轮转切号 / 拼车换新号 / A-B-A)"| ROLLOVER["推进 epoch+1 + 全新随机 UUID_New / 清空密文白名单 / 正向构造新账号首轮对话"]
 ```
+
+</details>
 
 ### 2.3 终端直读版数据流与五分支决策树
 

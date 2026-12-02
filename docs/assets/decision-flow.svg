@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="640" viewBox="0 0 1160 640">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; rx: 16; stroke: #cbd5e1; stroke-width: 1.5; }
+      .node { fill: #ffffff; rx: 8; stroke-width: 1.6; }
+      .n-start { fill: #eff6ff; stroke: #3b82f6; }
+      .n-check { fill: #fefce8; stroke: #eab308; }
+      .n-deny { fill: #fff1f2; stroke: #f43f5e; }
+      .n-ok { fill: #ecfdf5; stroke: #10b981; }
+      .n-cont { fill: #eef2ff; stroke: #6366f1; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 11.5px; fill: #334155; }
+      .lbl { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 700; fill: #334155; }
+      .line { stroke: #475569; stroke-width: 1.8; fill: none; }
+      .line-red { stroke: #e11d48; stroke-width: 1.8; fill: none; }
+      .line-green { stroke: #059669; stroke-width: 1.8; fill: none; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e11d48"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="1152" height="632" class="bg"/>
+  <text x="28" y="36" class="title">五分支请求决策与安全阻断状态图（首次 / 同号续聊 / 同号重连 / 换号新建 / 残缺阻断）</text>
+
+  <!-- Gate 1 -->
+  <rect x="44" y="62" width="430" height="58" class="node n-check"/>
+  <text x="60" y="85" class="h1">关卡 1：入口与覆盖率检查（AdapterCoverageGate）</text>
+  <text x="60" y="105" class="sub">是否为独立 /responses/compact 或未注册覆盖的旁路端点/模型？</text>
+
+  <rect x="640" y="62" width="480" height="58" class="node n-deny"/>
+  <text x="658" y="85" class="h1" fill="#be123c">【阻断出口 1】直接本地拒绝（上游 0 次出站）</text>
+  <text x="658" y="105" class="sub">严防未命中 upstream_adapter 时静默回退到宿主原生 Provider 造成跨号泄漏</text>
+
+  <!-- Gate 2 -->
+  <rect x="44" y="158" width="430" height="62" class="node n-check"/>
+  <text x="60" y="181" class="h1">关卡 2：原连接续接检查（ConnectionLocal）</text>
+  <text x="60" y="202" class="sub">是否已绑定当前实选 (account_id, cred_rev) 且持有有效同代原连接续接？</text>
+
+  <rect x="640" y="158" width="480" height="62" class="node n-cont"/>
+  <text x="658" y="181" class="h1" fill="#4338ca">【分支 B：同号原连接续聊】</text>
+  <text x="658" y="202" class="sub">保持 epoch 与本代 UUID 不变；保留本代白名单密文，复用原连接增量发送</text>
+
+  <!-- Gate 3 -->
+  <rect x="44" y="260" width="430" height="68" class="node n-check"/>
+  <text x="60" y="283" class="h1">关卡 3：统一可移植完整性门禁（PortabilityGate）</text>
+  <text x="60" y="303" class="sub">首次 / 换号 / 断连重建均必过：历史是否自包含完整？</text>
+  <text x="60" y="319" class="sub">（无裸 delta、无孤立旧 compact 密文、无异源私有 file_id、工具成对闭合）</text>
+
+  <rect x="640" y="260" width="480" height="68" class="node n-deny"/>
+  <text x="658" y="283" class="h1" fill="#be123c">【分支 E / 阻断出口 2】返回 409 history_required / attachment_required</text>
+  <text x="658" y="303" class="sub">目标新账号 0 次出站！绝不向新账号盲发半截无头增量或旧号文件引用</text>
+  <text x="658" y="319" class="sub">提示客户端重新提交不含旧原生 ID 的完整可移植输入</text>
+
+  <!-- Gate 4: Owner Compare -->
+  <rect x="44" y="370" width="430" height="60" class="node n-start"/>
+  <text x="60" y="393" class="h1">关卡 4：核对账本旧归属 Old 与实租 Now = (account_id, cred_rev)</text>
+  <text x="60" y="413" class="sub">发前先执行 StatePutRequest CAS 写入 Possible 水位（防崩溃重放）</text>
+
+  <!-- 3 Action Outcomes at Bottom -->
+  <rect x="44" y="482" width="336" height="122" class="node n-ok"/>
+  <text x="60" y="506" class="h1" fill="#047857">【分支 A：聊天首次出现】</text>
+  <text x="60" y="527" class="sub">• 建 epoch = 1，生成全新随机 Uuid::now_v7()</text>
+  <text x="60" y="546" class="sub">• 密文白名单置空（剥离首包一切外来密文）</text>
+  <text x="60" y="565" class="sub">• 剥离安装/窗口/工作区环境头</text>
+  <text x="60" y="584" class="sub">• 在选定健康账号发起纯净第 1 轮</text>
+
+  <rect x="404" y="482" width="344" height="122" class="node n-cont"/>
+  <text x="420" y="506" class="h1" fill="#4338ca">【分支 C：同号断连重建 (Now == Old)】</text>
+  <text x="420" y="527" class="sub">• 保持当前 epoch 与本代上游 UUID 不变</text>
+  <text x="420" y="546" class="sub">• 放弃已失效旧连接，不带 previous_response_id</text>
+  <text x="420" y="565" class="sub">• 剔除更早旧代密文，保留本代白名单密文</text>
+  <text x="420" y="584" class="sub">• 重连发送完整历史，维持本代前缀稳定</text>
+
+  <rect x="772" y="482" width="356" height="122" class="node n-ok"/>
+  <text x="788" y="506" class="h1" fill="#047857">【分支 D：换号新建对话 (Now != Old)】</text>
+  <text x="788" y="527" class="sub">• 涵盖：轮转切号 / $500 耗尽换新号 / A→B→A 回切</text>
+  <text x="788" y="546" class="sub">• 推进 epoch + 1，生成全新随机 UUID（绝不复用旧代）</text>
+  <text x="788" y="565" class="sub">• 清空密文白名单，剥光旧号全部密文/ID/turn-state</text>
+  <text x="788" y="584" class="sub">• 正向重构为新账号第 1 轮全新对话；第 2 轮起前缀对齐</text>
+
+  <!-- Edges -->
+  <path d="M 474 91 L 640 91" class="line-red" marker-end="url(#arr-red)"/>
+  <text x="536" y="83" class="lbl" fill="#be123c">是 (拦截)</text>
+
+  <path d="M 259 120 L 259 158" class="line" marker-end="url(#arr)"/>
+  <text x="268" y="144" class="lbl">否</text>
+
+  <path d="M 474 189 L 640 189" class="line-green" marker-end="url(#arr-green)"/>
+  <text x="536" y="181" class="lbl" fill="#4338ca">是 (续聊)</text>
+
+  <path d="M 259 220 L 259 260" class="line" marker-end="url(#arr)"/>
+  <text x="268" y="245" class="lbl">否</text>
+
+  <path d="M 474 294 L 640 294" class="line-red" marker-end="url(#arr-red)"/>
+  <text x="520" y="286" class="lbl" fill="#be123c">不完整 (阻断)</text>
+
+  <path d="M 259 328 L 259 370" class="line-green" marker-end="url(#arr-green)"/>
+  <text x="268" y="354" class="lbl" fill="#047857">完整可移植</text>
+
+  <path d="M 180 430 L 180 482" class="line-green" marker-end="url(#arr-green)"/>
+  <text x="108" y="462" class="lbl" fill="#047857">账本无记录</text>
+
+  <path d="M 320 430 L 550 482" class="line" marker-end="url(#arr)"/>
+  <text x="458" y="456" class="lbl" fill="#4338ca">Now == Old</text>
+
+  <path d="M 450 430 L 910 482" class="line-green" marker-end="url(#arr-green)"/>
+  <text x="720" y="456" class="lbl" fill="#047857">Now != Old (换号)</text>
+</svg>

@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="780" viewBox="0 0 1160 780">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; rx: 16; stroke: #cbd5e1; stroke-width: 1.5; }
+      .zone { rx: 12; stroke-width: 1.5; }
+      .zone-client { fill: #eff6ff; stroke: #93c5fd; }
+      .zone-host { fill: #ffffff; stroke: #94a3b8; }
+      .zone-state { fill: #fefce8; stroke: #fde047; }
+      .zone-up { fill: #ecfdf5; stroke: #6ee7b7; }
+      .box { fill: #ffffff; rx: 8; stroke-width: 1.5; }
+      .b-blue { stroke: #3b82f6; fill: #ffffff; }
+      .b-indigo { stroke: #6366f1; fill: #f5f3ff; }
+      .b-amber { stroke: #d97706; fill: #fffbeb; }
+      .b-emerald { stroke: #059669; fill: #ecfdf5; }
+      .b-rose { stroke: #e11d48; fill: #fff1f2; }
+      .b-slate { stroke: #64748b; fill: #f8fafc; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .ztitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 11.5px; fill: #334155; }
+      .edge-lbl { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 11px; font-weight: 600; fill: #334155; }
+      .line { stroke: #475569; stroke-width: 1.8; fill: none; }
+      .line-dash { stroke: #d97706; stroke-width: 1.6; stroke-dasharray: 5,4; fill: none; }
+      .line-green { stroke: #059669; stroke-width: 2; fill: none; }
+      .line-blue { stroke: #2563eb; stroke-width: 2; fill: none; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="1152" height="772" class="bg"/>
+  <text x="28" y="36" class="title">cpr.session-isolator 全景架构图（零改宿主 · 轮转号池 × 拼车单活双模通用）</text>
+
+  <!-- 1. Clients Zone -->
+  <rect x="24" y="54" width="1112" height="92" class="zone zone-client"/>
+  <text x="40" y="76" class="ztitle">下游客户端层（无需感知网关切号）</text>
+
+  <rect x="240" y="66" width="380" height="66" class="box b-blue"/>
+  <text x="256" y="88" class="h1">HTTP JSON / SSE 客户端（Codex CLI / IDE / SDK）</text>
+  <text x="256" y="107" class="sub">POST /v1/responses · 每轮携带完整 input[] 与旧会话标识</text>
+  <text x="256" y="123" class="sub">支持一人一独立 Key，也支持共享 Key 无状态降级隔离</text>
+
+  <rect x="660" y="66" width="450" height="66" class="box b-blue"/>
+  <text x="676" y="88" class="h1">WebSocket 客户端（Responses WS v2）</text>
+  <text x="676" y="107" class="sub">response.create（Full 全量帧 / Delta 增量帧 / generate:false 预热帧）</text>
+  <text x="676" y="123" class="sub">原生握手认证 + 每轮重新鉴权</text>
+
+  <!-- 2. Host + Plugin Zone -->
+  <rect x="24" y="170" width="760" height="462" class="zone zone-host"/>
+  <text x="40" y="194" class="ztitle">codex-proxy-rs 宿主 + cpr.session-isolator 插件流水线（gateway-plugin-sdk RPC v4）</text>
+
+  <!-- Step 1a & 1b -->
+  <rect x="44" y="210" width="340" height="68" class="box b-slate"/>
+  <text x="58" y="231" class="h1">①a middleware v5: http（认证前入口）</text>
+  <text x="58" y="250" class="sub">• 检查路径/大小/编码边界</text>
+  <text x="58" y="266" class="sub">• 默认拦截禁用受管域独立 /responses/compact</text>
+
+  <rect x="416" y="210" width="348" height="68" class="box b-slate"/>
+  <text x="430" y="231" class="h1">①b middleware v5: websocket（逐消息）</text>
+  <text x="430" y="250" class="sub">• 识别 response.create 与 generate:false 预热帧</text>
+  <text x="430" y="266" class="sub">• 保留 Ping / Pong / Close 原生连接生命周期</text>
+
+  <!-- Step 2 -->
+  <rect x="44" y="302" width="720" height="72" class="box b-indigo"/>
+  <text x="60" y="323" class="h1">② middleware v5: request（已认证 client_key_id，选号前）</text>
+  <text x="60" y="342" class="sub">• 提取租户定位键 Locator；写入进程内有界 IntentTable（按 instance_incarnation + request_id 严格关联）</text>
+  <text x="60" y="359" class="sub">• 统一前置门禁 PortabilityGate：校验首次/换号/断连请求的历史完整性（拒绝裸 delta、异源 file_id、孤立旧 compact）</text>
+
+  <!-- Step 3 -->
+  <rect x="44" y="396" width="720" height="74" class="box b-indigo"/>
+  <text x="60" y="417" class="h1">③ scheduler v3: schedule_account（轮转池 × 拼车单活自适应选号）</text>
+  <text x="60" y="436" class="sub">• 原号在 candidates 中且 available 且未达额度阈值 → Pick(原号) 强粘性锁死，保持缓存稳定</text>
+  <text x="60" y="453" class="sub">• 原号耗尽/下线 且 有其他可用候选号 → DelegateFiltered 切新号；单活模式仅 1 个候选号时绝不排除自锁</text>
+
+  <!-- Step 4 -->
+  <rect x="44" y="492" width="720" height="54" class="box b-rose"/>
+  <text x="60" y="513" class="h1">④ middleware v5: attempt + retry_policy v2（覆盖率与防重放守卫）</text>
+  <text x="60" y="532" class="sub">• AdapterCoverageGate：未覆盖端点/模型直接阻断，严防漏回原生 Provider；已入 Possible 或半截流中断强制 Stop</text>
+
+  <!-- Step 5 -->
+  <rect x="44" y="564" width="720" height="56" class="box b-emerald"/>
+  <text x="60" y="584" class="h1">⑤ upstream_adapter v3: execute（唯一权威拿到实租 account_id + credential_revision）</text>
+  <text x="60" y="603" class="sub">• 发前 CAS 落盘 Possible 水位 → 同 owner 保留本代密文白名单；异 owner 推进 epoch+1 正向白名单重构新首轮请求</text>
+
+  <!-- 3. Right Side Ledger & Async Zone -->
+  <rect x="804" y="170" width="332" height="462" class="zone zone-state"/>
+  <text x="820" y="194" class="ztitle">状态账本与异步旁路（零聊天明文）</text>
+
+  <rect x="820" y="216" width="300" height="196" class="box b-amber"/>
+  <text x="836" y="240" class="h1">host.state 命名空间: ledger</text>
+  <text x="836" y="262" class="sub">• 固定 256 分桶槽: b00 .. bff</text>
+  <text x="836" y="281" class="sub">• 闭合配额: 256 × 32 KiB = 8 MiB</text>
+  <text x="836" y="300" class="sub">• 记录字段（≤ 1.1 KiB / 线程）：</text>
+  <text x="848" y="319" class="sub">- active_owner (account_id, cred_rev)</text>
+  <text x="848" y="337" class="sub">- epoch (单调递增) + fence + Possible 水位</text>
+  <text x="848" y="355" class="sub">- 随机 Uuid::now_v7() (防删除后旧代复活)</text>
+  <text x="848" y="373" class="sub">- owned_cipher_macs (最近 32 条密文 HMAC)</text>
+  <text x="836" y="396" class="sub">• 乐观锁: StatePutRequest(expected_version)</text>
+
+  <rect x="820" y="436" width="300" height="82" class="box b-slate"/>
+  <text x="836" y="458" class="h1">异步旁路: observer v2</text>
+  <text x="836" y="478" class="sub">• 订阅 request_completed 幂等终态核对</text>
+  <text x="836" y="496" class="sub">• 不阻塞数据面主链路，不作授权依据</text>
+
+  <rect x="820" y="536" width="300" height="82" class="box b-slate"/>
+  <text x="836" y="558" class="h1">独立定时: maintenance v1（每 30s）</text>
+  <text x="836" y="578" class="sub">• 按槽号 b00..bff 轮询 GC 回收过期已完成项</text>
+  <text x="836" y="596" class="sub">• 严格跳过 Possible 在途记录，刷新额度快照</text>
+
+  <!-- 4. Upstream Zone -->
+  <rect x="24" y="656" width="1112" height="100" class="zone zone-up"/>
+  <text x="40" y="680" class="ztitle">上游 OpenAI 账号层（宿主受管注入凭据与专属代理）</text>
+
+  <rect x="150" y="690" width="390" height="54" class="box b-blue"/>
+  <text x="168" y="712" class="h1">同代续聊路径 → 原账号 A（$500）</text>
+  <text x="168" y="731" class="sub">保持 UUID_E1 不变 · 保留本代白名单密文 · 延续前缀缓存</text>
+
+  <rect x="610" y="690" width="440" height="54" class="box b-emerald"/>
+  <text x="628" y="712" class="h1">换代新建路径 → 新账号 B（$500，epoch + 1）</text>
+  <text x="628" y="731" class="sub">全新随机 UUID_E2 · 零旧密文/零旧头 · 作为纯净第 1 轮新对话发出</text>
+
+  <!-- Connectors -->
+  <path d="M 340 132 L 230 210" class="line" marker-end="url(#arrow)"/>
+  <path d="M 800 132 L 600 210" class="line" marker-end="url(#arrow)"/>
+  <path d="M 214 278 L 214 302" class="line" marker-end="url(#arrow)"/>
+  <path d="M 590 278 L 590 302" class="line" marker-end="url(#arrow)"/>
+  <path d="M 404 374 L 404 396" class="line" marker-end="url(#arrow)"/>
+  <path d="M 404 470 L 404 492" class="line" marker-end="url(#arrow)"/>
+  <path d="M 404 546 L 404 564" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Ledger interactions -->
+  <path d="M 820 330 L 764 330" class="line-dash" marker-end="url(#arrow-amber)"/>
+  <text x="770" y="322" class="edge-lbl">读旧归属</text>
+
+  <path d="M 764 592 L 802 592 L 802 365 L 820 365" class="line-dash" marker-end="url(#arrow-amber)"/>
+  <text x="768" y="424" class="edge-lbl">两阶段 CAS</text>
+
+  <path d="M 970 436 L 970 412" class="line-dash" marker-end="url(#arrow-amber)"/>
+  <path d="M 820 576 L 792 576 L 792 390 L 820 390" class="line-dash" marker-end="url(#arrow-amber)"/>
+
+  <!-- Upstream connections -->
+  <path d="M 320 620 L 320 690" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <text x="206" y="648" class="edge-lbl" fill="#1d4ed8">Now == Old (原号未变)</text>
+
+  <path d="M 560 620 L 780 690" class="line-green" marker-end="url(#arrow-green)"/>
+  <text x="675" y="648" class="edge-lbl" fill="#047857">Now != Old (切号 / 换绑 / A→B→A)</text>
+</svg>
