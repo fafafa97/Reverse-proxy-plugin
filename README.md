@@ -23,52 +23,67 @@
 
 ## 2. 系统全景架构图
 
-### 2.1 Mermaid 架构视图
+### 2.1 全景模块与数据流图（Mermaid）
 
 ```mermaid
-flowchart TB
+flowchart TD
     subgraph Clients["下游客户端层"]
-        C_HTTP["HTTP JSON / SSE 客户端<br/>POST /v1/responses"]
-        C_WS["WebSocket 客户端<br/>response.create (Full / Delta / Prewarm)"]
+        C_HTTP["HTTP JSON / SSE 客户端 (POST /v1/responses)"]
+        C_WS["WebSocket 客户端 (Full / Delta / Prewarm)"]
     end
 
     subgraph Plugin["codex-proxy-rs 宿主 + cpr.session-isolator 插件"]
-        direction TB
-        IN_HTTP["middleware v5: http<br/>• 认证前入口边界检查<br/>• 拦截禁用受管域独立 /responses/compact"]
-        IN_WS["middleware v5: websocket<br/>• 逐消息检查入站 response.create / generate:false 预热<br/>• 透传 Ping / Pong / Close 原生生命周期"]
-
-        REQ["middleware v5: request（已认证 client_key_id，选号前）<br/>• 提取租户定位键 Locator + 过『可移植完整性门禁 PortabilityGate』<br/>• 查 256 分桶账本读取旧归属 Old = (account_id, cred_rev)"]
-
-        SCHED["scheduler v3（双模自适应选号）<br/>• 原号在候选集且 available 且未超水位 → Pick(原号) 粘性锁死<br/>• 原号不可用/超水位 且 有其他可用候选号 → DelegateFiltered 切新号<br/>• 单活模式无备选号 → Delegate 保留原号，不自锁"]
-
-        ATT["middleware v5: attempt + retry_policy v2<br/>• AdapterCoverageGate：禁止受保护请求未命中适配器静默回退原生<br/>• 已入 Possible / 半截流中断时 retry_policy 强制 Stop 防双发"]
-
-        ADAPTER["upstream_adapter v3: execute（OpenAI 受管出站终端）<br/>• 唯一权威获取实选 Now = (account_id, credential_revision)<br/>• 发前先 CAS 落盘 in_flight = Possible { op_id, fence }<br/>• Now == Old: 沿用本代随机 UUID，剔除旧代密文、保留本代白名单密文<br/>• Now != Old: epoch+1，分配新随机 UUID，白名单正向构造无密文首轮请求<br/>• 受管 upstream_http / upstream_websocket 出站 + 全生命周期响应别名映射"]
-
-        LEDGER[("host.state: ledger<br/>b00..bff 256 固定分桶槽<br/>256 × 32 KiB = 8 MiB<br/>零聊天明文落盘")]
-
-        OBS["异步旁路 observer v2 (request_completed 对账)"]
-        MAINT["独立定时 maintenance v1（轮询 b00..bff 回收过期已完成记录）"]
-
-        C_HTTP --> IN_HTTP --> REQ
-        C_WS --> IN_WS --> REQ
-        REQ --> SCHED --> ATT --> ADAPTER
-        REQ -. "读取绑定" .-> LEDGER
-        ADAPTER <-->|"两阶段 CAS (Possible → Committed)"| LEDGER
-        OBS -. "终态核对" .-> LEDGER
-        MAINT -. "跳过 Possible 在途项，GC 过期项" .-> LEDGER
+        IN_HTTP["1a. middleware v5: http (入口边界检查 / 禁用独立 compact)"]
+        IN_WS["1b. middleware v5: websocket (逐消息识别预热与控制帧)"]
+        REQ["2. middleware v5: request (提取租户 Locator / 执行完整性门禁 PortabilityGate)"]
+        SCHED["3. scheduler v3 (原号健康则 Pick 粘性锁死 / 耗尽且有备选号则切新号 / 单活无备选保留原号)"]
+        ATT["4. middleware v5: attempt + retry_policy v2 (AdapterCoverageGate 防漏回原生 / 半截流中断强制 Stop)"]
+        ADAPTER["5. upstream_adapter v3: execute (核验实租 account_id + cred_rev / 两阶段 CAS / 白名单正向重建报文)"]
+        LEDGER["host.state: ledger (b00..bff 256 分桶槽 / 8 MiB 闭合配额 / 零明文落盘)"]
+        OBS["异步旁路: observer v2 (request_completed 终态对账)"]
+        MAINT["独立定时: maintenance v1 (轮询 b00..bff 回收过期已完成记录)"]
     end
 
     subgraph Upstream["上游 OpenAI 账号层"]
-        U_A["账号 A ($500)<br/>独立连接 · 独立 UUID_E1"]
-        U_B["账号 B ($500)<br/>独立连接 · 独立 UUID_E2"]
+        U_A["账号 A ($500) - 独立连接与 UUID_E1"]
+        U_B["账号 B ($500) - 独立连接与 UUID_E2"]
     end
 
-    ADAPTER -->|"同代续聊"| U_A
-    ADAPTER -->|"换代新建对话"| U_B
+    C_HTTP --> IN_HTTP
+    C_WS --> IN_WS
+    IN_HTTP --> REQ
+    IN_WS --> REQ
+    REQ --> SCHED
+    SCHED --> ATT
+    ATT --> ADAPTER
+    REQ -.->|"读取上次归属"| LEDGER
+    ADAPTER -->|"发前 Possible 预占 / 终态 Committed 提交"| LEDGER
+    OBS -.->|"终态核对"| LEDGER
+    MAINT -.->|"跳过在途项并回收过期项"| LEDGER
+    ADAPTER -->|"同代续聊 (Now == Old)"| U_A
+    ADAPTER -->|"换代新建对话 (Now != Old, epoch+1)"| U_B
 ```
 
-### 2.2 终端直读版数据流与五分支决策树
+### 2.2 五分支请求决策流程图（Mermaid）
+
+```mermaid
+flowchart TD
+    S["收到受管请求"] --> G1{"是否为独立 compact 或未覆盖端点?"}
+    G1 -->|"是"| R_DENY["直接拒绝 (0 次出站, 严防落回原生)"]
+    G1 -->|"否"| G2{"是否为原连接有效 ConnectionLocal 续接?"}
+
+    G2 -->|"是 (分支 B: 同号原连接续聊)"| CONT_WS["保持 epoch 与本代 UUID 不变 / 复用原连接继续对话"]
+    G2 -->|"否 (首次 / 换号 / 断连重建)"| GATE{"PortabilityGate: 是否具备完整可移植历史?"}
+
+    GATE -->|"否 (裸 delta / 旧 compact 密文 / 异源 file_id)"| R_409["返回 409 history_required 或 attachment_required (新号 0 次出站)"]
+    GATE -->|"是"| OWN{"对比账本旧归属 Old 与实租 Now (account_id + cred_rev)"}
+
+    OWN -->|"首次出现 (分支 A)"| NEW_E1["建 epoch=1 + 全新随机 UUID_E1 / 剥离外来密文与客户端环境头 / 发起纯净首轮"]
+    OWN -->|"Now == Old (分支 C: 同号断连重建)"| REBUILD_SAME["保持 epoch 与 UUID_E 不变 / 保留本代白名单密文重连发送"]
+    OWN -->|"Now != Old (分支 D: 轮转切号 / 拼车换新号 / A-B-A)"| ROLLOVER["推进 epoch+1 + 全新随机 UUID_New / 清空密文白名单 / 正向构造新账号首轮对话"]
+```
+
+### 2.3 终端直读版数据流与五分支决策树
 
 ```text
 收到受管请求
