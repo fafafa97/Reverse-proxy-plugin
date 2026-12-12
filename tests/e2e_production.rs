@@ -737,7 +737,7 @@ async fn e2e_foreign_session_strictly_rejected_at_request_stage_with_custom_chin
     let body_frame = MiddlewareBodyFrame::decode(&stream.payload).unwrap();
     let err_json: Value = serde_json::from_slice(&body_frame.payload).unwrap();
     assert_eq!(err_json["error"]["code"], "foreign_session_rejected");
-    assert_eq!(err_json["error"]["param"], "foreign_session_not_registered");
+    assert_eq!(err_json["error"]["param"], "foreign_turn_state_header");
     assert_eq!(
         err_json["error"]["message"],
         DEFAULT_FOREIGN_SESSION_MESSAGE
@@ -1666,6 +1666,122 @@ async fn e2e_direct_409_framing_matches_host_contract_across_transports_and_larg
             Message::End { id: end_id, error: None } if end_id == call_id
         ));
     }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_codex_desktop_brand_new_turn1_with_config_update_and_additional_tools_succeeds_then_cuts_over()
+ {
+    let mut h = HostHarness::start(json!({"mode": "pool_rotation"})).await;
+
+    let session = "01a269c5-1111-7000-8000-000000000001";
+    let turn1 = json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "stream": true,
+        "prompt_cache_key": session,
+        "client_metadata": {
+            "session_id": session,
+            "thread_id": session,
+            "x-codex-window-id": format!("{session}:0")
+        },
+        "input": [
+            {"type": "configuration_update", "reasoning": {"effort": "high"}},
+            {"type": "additional_tools", "id": "item_mcp_1", "role": "developer", "tools": [
+                {
+                    "type": "function",
+                    "name": "open_doc",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_id": {"type": "string"},
+                            "container_id": {"type": "string"}
+                        }
+                    }
+                }
+            ]},
+            {"id": "msg_dev_1", "type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<codex_apps_client_time_context><timezone>Asia/Shanghai</timezone></codex_apps_client_time_context>"}]},
+            {"id": "msg_user_1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello brand new chat"}], "internal_chat_message_metadata_passthrough": {"turn_id": "t1", "content_item_kinds": ["user.text"]}}
+        ]
+    });
+
+    // Turn 1 on acct-a must NOT be rejected as foreign; it registers in session_ledger!
+    let (wire_t1, hdrs_t1) = h
+        .run_turn(
+            1, "desk-t1", "key-pool", session, "acct-a", turn1, None, false,
+        )
+        .await;
+    let uuid_a = header_str(&hdrs_t1, "session-id").unwrap().to_owned();
+    assert_ne!(uuid_a, session);
+    assert_eq!(wire_t1["prompt_cache_key"], uuid_a);
+    assert!(!h.store.is_empty());
+
+    // Turn 2 on acct-a carries turn-state + reasoning + assistant -> recognized as registered!
+    let turn2 = json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "stream": true,
+        "prompt_cache_key": session,
+        "input": [
+            {"type": "configuration_update", "reasoning": {"effort": "high"}},
+            {"type": "additional_tools", "id": "item_mcp_1", "role": "developer", "tools": [
+                {"type": "function", "name": "open_doc", "parameters": {"type": "object", "properties": {"file_id": {"type": "string"}}}}
+            ]},
+            {"id": "msg_dev_1", "type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<codex_apps_client_time_context><timezone>Asia/Shanghai</timezone></codex_apps_client_time_context>"}]},
+            {"id": "msg_user_1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello brand new chat"}]},
+            {"id": "rs_a_1", "type": "reasoning", "encrypted_content": "ENC_FROM_A"},
+            {"id": "msg_a_2", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi!"}]},
+            {"id": "msg_user_2", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+        ]
+    });
+    let (wire_t2, hdrs_t2) = h
+        .run_turn(
+            21,
+            "desk-t2",
+            "key-pool",
+            session,
+            "acct-a",
+            turn2.clone(),
+            Some("turn_state_acct_a"),
+            false,
+        )
+        .await;
+    assert_eq!(header_str(&hdrs_t2, "session-id"), Some(uuid_a.as_str()));
+    assert_eq!(
+        header_str(&hdrs_t2, "x-codex-turn-state"),
+        Some("turn_state_acct_a")
+    );
+    assert_eq!(wire_t2["input"].as_array().unwrap().len(), 7);
+
+    // Turn 3 rotates to acct-b -> full clean-room sanitization (fresh UUID, strips ENC_FROM_A + turn-state, keeps additional_tools & prose)
+    let (wire_t3, hdrs_t3) = h
+        .run_turn(
+            41,
+            "desk-t3",
+            "key-pool",
+            session,
+            "acct-b",
+            turn2,
+            Some("turn_state_acct_a"),
+            false,
+        )
+        .await;
+    let uuid_b = header_str(&hdrs_t3, "session-id").unwrap().to_owned();
+    assert_ne!(uuid_b, uuid_a);
+    assert!(header_str(&hdrs_t3, "x-codex-turn-state").is_none());
+    let items_b = wire_t3["input"].as_array().unwrap();
+    assert_eq!(items_b.len(), 6);
+    assert!(
+        items_b
+            .iter()
+            .all(|it| it.get("type") != Some(&json!("reasoning")))
+    );
+    assert!(
+        items_b
+            .iter()
+            .any(|it| it.get("type") == Some(&json!("additional_tools")))
+    );
 
     h.shutdown().await;
 }

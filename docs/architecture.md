@@ -1,4 +1,4 @@
-# `cpr.session-isolator` 工程架构与运行规范（v0.2.1）
+# `cpr.session-isolator` 工程架构与运行规范（v0.2.2）
 
 ## 1. 协议与能力契约
 

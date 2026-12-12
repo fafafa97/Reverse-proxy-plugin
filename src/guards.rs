@@ -133,6 +133,25 @@ pub fn conflict_response(
     )
 }
 
+/// Build a direct HTTP 409 Conflict `MiddlewareResponse` for unregistered foreign sessions,
+/// embedding a non-secret machine diagnostic `reason` in `error.param` while keeping the
+/// configured user-facing `message` verbatim.
+#[must_use]
+pub fn foreign_session_response_with_reason(
+    protocol: String,
+    transport: MiddlewareTransport,
+    reason: &str,
+    message: &str,
+) -> MiddlewareResponse {
+    direct_conflict(
+        protocol,
+        transport,
+        "foreign_session_rejected",
+        reason,
+        message,
+    )
+}
+
 /// Build a direct HTTP 409 Conflict `MiddlewareResponse` for unregistered foreign sessions.
 #[must_use]
 pub fn foreign_session_response(
@@ -140,10 +159,9 @@ pub fn foreign_session_response(
     transport: MiddlewareTransport,
     message: &str,
 ) -> MiddlewareResponse {
-    direct_conflict(
+    foreign_session_response_with_reason(
         protocol,
         transport,
-        "foreign_session_rejected",
         "foreign_session_not_registered",
         message,
     )

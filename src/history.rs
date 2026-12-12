@@ -211,110 +211,159 @@ pub fn is_semantic_compaction(headers: &[MiddlewareHeader], body: Option<&Value>
     false
 }
 
-fn is_server_issued_id(id: &str) -> bool {
+fn is_server_output_id(id: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "rs_", "msg_", "fc_", "resp_", "item_", "cmp_", "lsh_", "ws_", "ig_", "cu_", "ts_", "mcp_",
+        "rs_", "fc_", "resp_", "cmp_", "lsh_", "ws_", "ig_", "cu_", "ts_", "mcp_",
     ];
     PREFIXES.iter().any(|prefix| id.starts_with(prefix))
 }
 
-fn value_contains_foreign_artifact(value: &Value, depth: usize) -> bool {
+fn is_prior_model_or_tool_item_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "reasoning"
+            | "item_reference"
+            | "compaction"
+            | "compaction_summary"
+            | "context_compaction"
+            | "compaction_trigger"
+            | "function_call"
+            | "function_call_output"
+            | "custom_tool_call"
+            | "custom_tool_call_output"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "shell_call"
+            | "shell_call_output"
+            | "computer_call"
+            | "computer_call_output"
+            | "tool_search_call"
+            | "tool_search_output"
+            | "web_search_call"
+            | "image_generation_call"
+            | "mcp_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+    )
+}
+
+fn value_foreign_artifact_reason(value: &Value, depth: usize) -> Option<&'static str> {
     if depth > 48 {
-        return true;
+        return None;
     }
     match value {
         Value::Object(obj) => {
-            if obj.get("encrypted_content").is_some_and(|v| !v.is_null())
-                || obj.get("encrypted_arguments").is_some_and(|v| !v.is_null())
-                || obj
-                    .get("encrypted_function_args")
-                    .is_some_and(|v| !v.is_null())
-                || obj.get("file_id").is_some_and(|v| !v.is_null())
-                || obj.get("container_id").is_some_and(|v| !v.is_null())
+            if non_empty_str(obj.get("encrypted_content")).is_some()
+                || non_empty_str(obj.get("encrypted_arguments")).is_some()
+                || non_empty_str(obj.get("encrypted_function_args")).is_some()
             {
-                return true;
+                return Some("foreign_encrypted_blob");
+            }
+            if non_empty_str(obj.get("file_id")).is_some()
+                || non_empty_str(obj.get("container_id")).is_some()
+            {
+                return Some("foreign_account_bound_file");
             }
             if let Some(id) = non_empty_str(obj.get("id"))
-                && is_server_issued_id(id)
+                && is_server_output_id(id)
             {
-                return true;
+                return Some("foreign_server_item_id");
             }
-            obj.values()
-                .any(|child| value_contains_foreign_artifact(child, depth + 1))
+            let skip_tools_schema =
+                obj.get("type").and_then(Value::as_str) == Some("additional_tools");
+            for (k, child) in obj {
+                if skip_tools_schema && k == "tools" {
+                    continue;
+                }
+                if let Some(reason) = value_foreign_artifact_reason(child, depth + 1) {
+                    return Some(reason);
+                }
+            }
+            None
         }
         Value::Array(items) => items
             .iter()
-            .any(|item| value_contains_foreign_artifact(item, depth + 1)),
-        _ => false,
+            .find_map(|item| value_foreign_artifact_reason(item, depth + 1)),
+        _ => None,
     }
 }
 
 fn object_has_turn_state(obj: &JsonObject) -> bool {
     ["x-codex-turn-state", "turn_state", "turnState"]
         .iter()
-        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        .any(|k| non_empty_str(obj.get(*k)).is_some())
 }
 
-/// Determine whether a request carries multi-turn history or account-bound protocol artifacts
-/// (meaning it is NOT a brand-new Turn-1 conversation and MUST already exist in our ledger
-/// when `rejectForeignSessions` is enabled).
+fn has_non_empty_conversation_ref(obj: &JsonObject) -> bool {
+    non_empty_str(obj.get("conversation")).is_some()
+        || obj
+            .get("conversation")
+            .and_then(Value::as_object)
+            .is_some_and(|map| !map.is_empty())
+}
+
+/// Inspect whether a request carries concrete multi-turn history or account-bound protocol
+/// artifacts (meaning it is NOT a brand-new Turn-1 conversation and MUST already exist in our
+/// ledger when `rejectForeignSessions` is enabled).
+///
+/// Returns `Some(machine_reason)` when foreign/prior-turn evidence is present, or `None` for
+/// legitimate fresh Turn-1 requests (including Codex Desktop/CLI `configuration_update`,
+/// `additional_tools`, `agent_message`, and client-authored `user`/`developer` items).
 #[must_use]
-pub fn detect_foreign_session(
+pub fn detect_foreign_session_reason(
     headers: &[MiddlewareHeader],
     body: Option<&Value>,
     protocol: &str,
-) -> bool {
+) -> Option<&'static str> {
     if has_header_non_empty(headers, "x-codex-turn-state") {
-        return true;
+        return Some("foreign_turn_state_header");
     }
     if is_semantic_compaction(headers, body) {
-        return true;
+        return Some("foreign_compaction_request");
     }
     if turn_metadata_objects(headers, body)
         .iter()
         .any(object_has_turn_state)
     {
-        return true;
+        return Some("foreign_turn_state_metadata");
     }
-    let Some(root) = body else {
-        return false;
-    };
+    let root = body?;
 
     if protocol == "chat_completions" {
-        let Some(obj) = root.as_object() else {
-            return false;
-        };
-        if obj
-            .get("previous_response_id")
-            .is_some_and(|v| !v.is_null())
-            || obj.get("conversation").is_some_and(|v| !v.is_null())
-            || object_has_turn_state(obj)
-        {
-            return true;
+        let obj = root.as_object()?;
+        if non_empty_str(obj.get("previous_response_id")).is_some() {
+            return Some("foreign_previous_response_id");
         }
-        if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
-            return messages.iter().any(|msg| {
+        if has_non_empty_conversation_ref(obj) {
+            return Some("foreign_conversation_ref");
+        }
+        if object_has_turn_state(obj) {
+            return Some("foreign_turn_state_body");
+        }
+        if let Some(messages) = obj.get("messages").and_then(Value::as_array)
+            && messages.iter().any(|msg| {
                 msg.as_object().is_some_and(|m| {
                     matches!(
                         non_empty_str(m.get("role")),
                         Some("assistant" | "tool" | "function")
                     )
                 })
-            });
+            })
+        {
+            return Some("foreign_chat_history");
         }
-        return false;
+        return None;
     }
 
-    let Some(obj) = target_object(root) else {
-        return false;
-    };
-    if obj
-        .get("previous_response_id")
-        .is_some_and(|v| !v.is_null())
-        || obj.get("conversation").is_some_and(|v| !v.is_null())
-        || object_has_turn_state(obj)
-    {
-        return true;
+    let obj = target_object(root)?;
+    if non_empty_str(obj.get("previous_response_id")).is_some() {
+        return Some("foreign_previous_response_id");
+    }
+    if has_non_empty_conversation_ref(obj) {
+        return Some("foreign_conversation_ref");
+    }
+    if object_has_turn_state(obj) {
+        return Some("foreign_turn_state_body");
     }
     for meta_key in ["client_metadata", "metadata"] {
         if obj
@@ -322,19 +371,14 @@ pub fn detect_foreign_session(
             .and_then(Value::as_object)
             .is_some_and(object_has_turn_state)
         {
-            return true;
+            return Some("foreign_turn_state_metadata");
         }
     }
 
-    let Some(input) = obj.get("input") else {
-        return false;
-    };
-    let Some(items) = input.as_array() else {
-        return false;
-    };
+    let items = obj.get("input")?.as_array()?;
     for value in items {
-        if value_contains_foreign_artifact(value, 0) {
-            return true;
+        if let Some(reason) = value_foreign_artifact_reason(value, 0) {
+            return Some(reason);
         }
         let Some(item) = value.as_object() else {
             continue;
@@ -343,14 +387,30 @@ pub fn detect_foreign_session(
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
-        if kind != "message" {
-            return true;
+        if kind == "message" && non_empty_str(item.get("role")) == Some("assistant") {
+            return Some("foreign_assistant_message");
         }
-        if non_empty_str(item.get("role")) == Some("assistant") {
-            return true;
+        if is_prior_model_or_tool_item_kind(kind) {
+            return Some(match kind {
+                "reasoning" => "foreign_reasoning_item",
+                "item_reference" => "foreign_item_reference",
+                "compaction" | "compaction_summary" | "context_compaction"
+                | "compaction_trigger" => "foreign_compaction_item",
+                _ => "foreign_tool_history",
+            });
         }
     }
-    false
+    None
+}
+
+/// Boolean helper over [`detect_foreign_session_reason`].
+#[must_use]
+pub fn detect_foreign_session(
+    headers: &[MiddlewareHeader],
+    body: Option<&Value>,
+    protocol: &str,
+) -> bool {
+    detect_foreign_session_reason(headers, body, protocol).is_some()
 }
 
 fn extract_text_preview(content: &Value, max_chars: usize) -> String {
@@ -470,13 +530,18 @@ fn check_no_bound_files(value: &Value, depth: usize) -> Result<(), HistoryError>
     }
     match value {
         Value::Object(obj) => {
-            if obj.get("file_id").is_some_and(|v| !v.is_null())
-                || obj.get("container_id").is_some_and(|v| !v.is_null())
-                || obj.get("container").is_some_and(|v| v.is_string())
+            if non_empty_str(obj.get("file_id")).is_some()
+                || non_empty_str(obj.get("container_id")).is_some()
+                || non_empty_str(obj.get("container")).is_some()
             {
                 return Err(HistoryError::BoundFile);
             }
-            for child in obj.values() {
+            let skip_tools_schema =
+                obj.get("type").and_then(Value::as_str) == Some("additional_tools");
+            for (k, child) in obj {
+                if skip_tools_schema && k == "tools" {
+                    continue;
+                }
                 check_no_bound_files(child, depth + 1)?;
             }
         }
@@ -498,21 +563,10 @@ fn is_valid_message_item(item: &JsonObject) -> bool {
         return false;
     }
     match item.get("content") {
-        Some(content) if non_empty_str(Some(content)).is_some() => true,
-        Some(Value::Array(parts)) if !parts.is_empty() => parts.iter().all(|part| {
-            part.as_object().is_some_and(|fields| {
-                matches!(
-                    non_empty_str(fields.get("type")),
-                    Some(
-                        "input_text"
-                            | "output_text"
-                            | "refusal"
-                            | "input_image"
-                            | "input_file"
-                            | "input_audio"
-                    )
-                )
-            })
+        Some(Value::String(_)) => true,
+        Some(Value::Array(parts)) => parts.iter().all(|part| {
+            part.as_object()
+                .is_some_and(|fields| non_empty_str(fields.get("type")).is_some())
         }),
         _ => false,
     }
@@ -530,10 +584,8 @@ pub fn check_portability(root: &Value) -> Result<(), HistoryError> {
     use HistoryError as E;
 
     let body = target_object(root).ok_or(E::Unsupported)?;
-    if body
-        .get("previous_response_id")
-        .is_some_and(|v| !v.is_null())
-        || body.get("conversation").is_some_and(|v| !v.is_null())
+    if non_empty_str(body.get("previous_response_id")).is_some()
+        || has_non_empty_conversation_ref(body)
     {
         return Err(E::PreviousResponse);
     }
@@ -610,7 +662,7 @@ pub fn check_portability(root: &Value) -> Result<(), HistoryError> {
                     return Err(E::BrokenToolChain);
                 }
             }
-            "local_shell_call" | "computer_call" => {
+            "local_shell_call" | "shell_call" | "computer_call" => {
                 let id = non_empty_str(item.get("call_id")).ok_or(E::BrokenToolChain)?;
                 if calls.insert(id, (kind, false)).is_some() {
                     return Err(E::BrokenToolChain);
@@ -619,6 +671,7 @@ pub fn check_portability(root: &Value) -> Result<(), HistoryError> {
             "function_call_output"
             | "custom_tool_call_output"
             | "local_shell_call_output"
+            | "shell_call_output"
             | "computer_call_output" => {
                 let id = non_empty_str(item.get("call_id")).ok_or(E::BrokenToolChain)?;
                 match item.get("output") {
@@ -647,8 +700,20 @@ pub fn check_portability(root: &Value) -> Result<(), HistoryError> {
                     *closed = true;
                 }
             }
-            "web_search_call" | "image_generation_call" | "mcp_call" | "mcp_list_tools" => {}
-            _ => return Err(E::Unsupported),
+            "agent_message" => {
+                has_message = true;
+            }
+            "configuration_update"
+            | "additional_tools"
+            | "web_search_call"
+            | "image_generation_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "file_search_call"
+            | "code_interpreter_call" => {}
+            // Unknown future client-authored control/context items pass portability once checked
+            // for bound files, server references, and compaction above.
+            _ => {}
         }
     }
 

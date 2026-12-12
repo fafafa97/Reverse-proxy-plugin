@@ -25,11 +25,11 @@ use crate::{
     config::{CompactPolicy, Mode, PluginConfig},
     guards::{
         compact_conflict_response, compact_guard_with_policy, conflict_response,
-        foreign_session_response,
+        foreign_session_response_with_reason,
     },
     history::{
         TaintedHistory, apply_request_header_mutations_with_state, check_portability,
-        collect_tainted_history, detect_foreign_session, is_semantic_compaction,
+        collect_tainted_history, detect_foreign_session_reason, is_semantic_compaction,
         rewrite_outbound_body_with_taint, sanitize_outbound_headers_with_state,
         sanitize_responses_value_with_taint, target_object,
     },
@@ -54,7 +54,7 @@ struct ActiveRequest {
     client_key_id: String,
     raw_session_key: Option<String>,
     portable: Result<(), &'static str>,
-    foreign_session: bool,
+    foreign_reason: Option<&'static str>,
     semantic_compaction: bool,
     tracked_bucket_session: Option<(String, String)>,
     last_attempt: Option<AttemptDecision>,
@@ -182,19 +182,24 @@ impl RuntimeState {
             .as_ref()
             .map_or(head.headers.as_slice(), |r| r.headers.as_slice());
 
-        let (parsed_json, portable, foreign_session, semantic_compaction) = if head.body_omitted {
-            (None, Err("body_omitted_unverifiable"), true, false)
+        let (parsed_json, portable, foreign_reason, semantic_compaction) = if head.body_omitted {
+            (
+                None,
+                Err("body_omitted_unverifiable"),
+                Some("foreign_body_omitted"),
+                false,
+            )
         } else if protocol == "openai" {
             let (json, port) = Self::inspect_responses_bytes(&call.request.body);
             let compact = is_semantic_compaction(ingress_headers, json.as_ref())
                 || is_semantic_compaction(&head.headers, json.as_ref());
-            let foreign = detect_foreign_session(ingress_headers, json.as_ref(), protocol)
-                || detect_foreign_session(&head.headers, json.as_ref(), protocol);
+            let foreign = detect_foreign_session_reason(ingress_headers, json.as_ref(), protocol)
+                .or_else(|| detect_foreign_session_reason(&head.headers, json.as_ref(), protocol));
             (json, port, foreign, compact)
         } else {
             let (json, port) = Self::inspect_chat_bytes(&call.request.body);
-            let foreign = detect_foreign_session(ingress_headers, json.as_ref(), protocol)
-                || detect_foreign_session(&head.headers, json.as_ref(), protocol);
+            let foreign = detect_foreign_session_reason(ingress_headers, json.as_ref(), protocol)
+                .or_else(|| detect_foreign_session_reason(&head.headers, json.as_ref(), protocol));
             (json, port, foreign, false)
         };
 
@@ -218,7 +223,9 @@ impl RuntimeState {
 
         // Fast-path foreign session rejection (Scheme 1): block unregistered multi-turn sessions
         // before account selection, lease acquisition, or Redis affinity mutation.
-        if self.config.reject_foreign_sessions() && foreign_session {
+        if self.config.reject_foreign_sessions()
+            && let Some(reason) = foreign_reason
+        {
             let known = if self.config.trust_client_key_isolation()
                 && let Some(raw_key) = raw_session_key.as_deref()
             {
@@ -235,9 +242,10 @@ impl RuntimeState {
                 false
             };
             if !known {
-                return Ok(foreign_session_response(
+                return Ok(foreign_session_response_with_reason(
                     head.protocol.clone(),
                     head.transport,
+                    reason,
                     self.config.foreign_session_message(),
                 )
                 .into());
@@ -250,7 +258,7 @@ impl RuntimeState {
                 client_key_id: head.client_key_id.clone(),
                 raw_session_key,
                 portable,
-                foreign_session,
+                foreign_reason,
                 semantic_compaction,
                 tracked_bucket_session: None,
                 last_attempt: None,
@@ -299,18 +307,37 @@ impl RuntimeState {
 
         let (mut parsed_json, live_portable, live_foreign, live_compact) =
             if call.request.head.body_omitted {
-                (None, Err("body_omitted_unverifiable"), true, false)
+                (
+                    None,
+                    Err("body_omitted_unverifiable"),
+                    Some("foreign_body_omitted"),
+                    false,
+                )
             } else if protocol == "openai" {
                 let (json, port) = Self::inspect_responses_bytes(&call.request.body);
                 let compact = is_semantic_compaction(ingress_headers, json.as_ref())
                     || is_semantic_compaction(&call.request.head.headers, json.as_ref());
-                let foreign = detect_foreign_session(ingress_headers, json.as_ref(), &protocol)
-                    || detect_foreign_session(&call.request.head.headers, json.as_ref(), &protocol);
+                let foreign =
+                    detect_foreign_session_reason(ingress_headers, json.as_ref(), &protocol)
+                        .or_else(|| {
+                            detect_foreign_session_reason(
+                                &call.request.head.headers,
+                                json.as_ref(),
+                                &protocol,
+                            )
+                        });
                 (json, port, foreign, compact)
             } else {
                 let (json, port) = Self::inspect_chat_bytes(&call.request.body);
-                let foreign = detect_foreign_session(ingress_headers, json.as_ref(), &protocol)
-                    || detect_foreign_session(&call.request.head.headers, json.as_ref(), &protocol);
+                let foreign =
+                    detect_foreign_session_reason(ingress_headers, json.as_ref(), &protocol)
+                        .or_else(|| {
+                            detect_foreign_session_reason(
+                                &call.request.head.headers,
+                                json.as_ref(),
+                                &protocol,
+                            )
+                        });
                 (json, port, foreign, false)
             };
 
@@ -331,7 +358,7 @@ impl RuntimeState {
                 client_key_id: call.request.head.client_key_id.clone(),
                 raw_session_key: raw,
                 portable: live_portable,
-                foreign_session: live_foreign,
+                foreign_reason: live_foreign,
                 semantic_compaction: live_compact,
                 tracked_bucket_session: None,
                 last_attempt: None,
@@ -357,7 +384,8 @@ impl RuntimeState {
         } else {
             active.portable
         };
-        let foreign_session = live_foreign || active.foreign_session;
+        let foreign_reason = live_foreign.or(active.foreign_reason);
+        let foreign_session = foreign_reason.is_some();
         let pre_cutover_taint = parsed_json.as_ref().map(collect_tainted_history);
         let pre_cutover_input_len = Self::input_array_len(parsed_json.as_ref());
 
@@ -392,9 +420,10 @@ impl RuntimeState {
 
         let (upstream_uuid, cutover, tracked, tainted) = match outcome {
             AttemptOutcome::RejectForeign => {
-                return Ok(foreign_session_response(
+                return Ok(foreign_session_response_with_reason(
                     protocol,
                     transport,
+                    foreign_reason.unwrap_or("foreign_session_not_registered"),
                     self.config.foreign_session_message(),
                 )
                 .into());
@@ -532,12 +561,16 @@ impl RuntimeState {
                     details: None,
                 });
             }
-            let foreign = detect_foreign_session(ingress_headers, parsed_json.as_ref(), "openai")
-                || detect_foreign_session(
-                    &call.request.head.headers,
-                    parsed_json.as_ref(),
-                    "openai",
-                );
+            let foreign_reason =
+                detect_foreign_session_reason(ingress_headers, parsed_json.as_ref(), "openai")
+                    .or_else(|| {
+                        detect_foreign_session_reason(
+                            &call.request.head.headers,
+                            parsed_json.as_ref(),
+                            "openai",
+                        )
+                    });
+            let foreign = foreign_reason.is_some();
             let raw_key = extract_raw_session_key_for_protocol(
                 ingress_headers,
                 parsed_json.as_ref(),
@@ -621,7 +654,7 @@ impl RuntimeState {
                                 client_key_id: meta.client_key_id.clone(),
                                 raw_session_key: raw_key,
                                 portable: port,
-                                foreign_session: foreign,
+                                foreign_reason,
                                 semantic_compaction: compact,
                                 tracked_bucket_session: tracked,
                                 last_attempt: Some(dec.clone()),

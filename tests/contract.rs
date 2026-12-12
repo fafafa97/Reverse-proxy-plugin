@@ -133,12 +133,28 @@ fn accepts_real_codex_requests_and_sanitizes_cutover_cleanly() {
     assert_eq!(inspect(&codex_payload), Ok(()));
     assert!(detect_foreign_session(&[], Some(&codex_payload), "openai"));
 
-    // Brand-new Turn 1 and WS prewarm are NOT foreign sessions and pass portability.
+    // Brand-new Turn 1 (including Codex Desktop configuration_update + additional_tools with
+    // schema properties named file_id/container_id + local msg_ ID) and WS prewarm are NOT foreign.
     let fresh_turn_1 = json!({
         "model": "gpt-5-codex",
+        "store": false,
         "input": [
-            {"role": "developer", "content": "brief"},
-            {"role": "user", "content": [{"type": "input_text", "text": "new task"}]}
+            {"type": "configuration_update", "reasoning": {"effort": "high"}},
+            {"type": "additional_tools", "id": "item_tools_1", "role": "developer", "tools": [
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_id": {"type": "string"},
+                            "container_id": {"type": "string"}
+                        }
+                    }
+                }
+            ]},
+            {"id": "msg_local_dev", "type": "message", "role": "developer", "content": [{"type": "input_text", "text": "brief"}]},
+            {"id": "msg_local_user", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "new task"}], "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1", "content_item_kinds": ["environments.environment_context"]}}
         ]
     });
     assert_eq!(inspect(&fresh_turn_1), Ok(()));

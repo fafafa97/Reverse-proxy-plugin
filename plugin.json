@@ -3,7 +3,7 @@
   "publisher": "cpr",
   "name": "session-isolator",
   "displayName": "会话换号隔离器",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "双模式通用跨账号会话隔离与无损新建对话插件（陌生会话本地严拒 + 池内换号全量协议净室清洗与缓存键重构）",
   "license": "Apache-2.0",
   "author": "fafafa97",
