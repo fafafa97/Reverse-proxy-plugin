@@ -3,7 +3,9 @@
 
 use std::{collections::HashMap, io::Write as _, process::Stdio, time::Duration};
 
-use cpr_session_isolator::{AUTHOR_MANIFEST, SessionIsolator};
+use cpr_session_isolator::{
+    AUTHOR_MANIFEST, SessionIsolator, config::DEFAULT_FOREIGN_SESSION_MESSAGE,
+};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Handshake, Manifest, Message, PROTOCOL_VERSION, PluginFault,
@@ -70,6 +72,7 @@ impl HostHarness {
             runtime_revs: HashMap::from([
                 ("acct-a".into(), (1, "org-alpha".into())),
                 ("acct-b".into(), (1, "org-beta".into())),
+                ("acct-c".into(), (1, "org-gamma".into())),
                 ("acct-shared".into(), (1, "org-carpool-1".into())),
             ]),
         }
@@ -102,40 +105,23 @@ impl HostHarness {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn call_stage(
+    async fn call_stage_with_headers(
         &mut self,
         call_id: u64,
         stage: Stage,
         method: &str,
         request_id: Option<&str>,
         account_id: Option<&str>,
-        ingress_session: Option<&str>,
+        ingress_headers: Option<Vec<MiddlewareHeader>>,
         params: Value,
         payload: Vec<u8>,
     ) {
-        let request = ingress_session.map(|sid| {
+        let request = ingress_headers.map(|headers| {
             std::sync::Arc::new(RequestContext {
                 method: "POST".into(),
                 uri: "/v1/responses".into(),
                 http_version: "HTTP/1.1".into(),
-                headers: vec![
-                    MiddlewareHeader {
-                        name: "session-id".into(),
-                        value: sid.as_bytes().to_vec(),
-                    },
-                    MiddlewareHeader {
-                        name: "thread-id".into(),
-                        value: sid.as_bytes().to_vec(),
-                    },
-                    MiddlewareHeader {
-                        name: "x-codex-turn-state".into(),
-                        value: b"turn_sig_prev".to_vec(),
-                    },
-                    MiddlewareHeader {
-                        name: "traceparent".into(),
-                        value: b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_vec(),
-                    },
-                ],
+                headers,
                 peer_addr: None,
                 client_ip: None,
             })
@@ -177,6 +163,36 @@ impl HostHarness {
             }))
             .await;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_stage(
+        &mut self,
+        call_id: u64,
+        stage: Stage,
+        method: &str,
+        request_id: Option<&str>,
+        account_id: Option<&str>,
+        ingress_session: Option<&str>,
+        params: Value,
+        payload: Vec<u8>,
+    ) {
+        let ingress = ingress_session.map(|sid| {
+            vec![
+                MiddlewareHeader {
+                    name: "session-id".into(),
+                    value: sid.as_bytes().to_vec(),
+                },
+                MiddlewareHeader {
+                    name: "thread-id".into(),
+                    value: sid.as_bytes().to_vec(),
+                },
+            ]
+        });
+        self.call_stage_with_headers(
+            call_id, stage, method, request_id, account_id, ingress, params, payload,
+        )
+        .await;
     }
 
     /// Service all state/auth callbacks until either `middleware.next` or final `Result` arrives.
@@ -262,33 +278,33 @@ impl HostHarness {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_turn(
+    async fn run_turn_with_headers(
         &mut self,
         base_id: u64,
         request_id: &str,
         client_key: &str,
-        client_session: &str,
+        protocol: &str,
+        ingress_headers: Vec<MiddlewareHeader>,
+        outbound_extra_headers: Vec<MiddlewareHeader>,
         account_id: &str,
         body: Value,
         gzip_outbound: bool,
     ) -> (Value, Vec<MiddlewareHeader>) {
         let raw_bytes = serde_json::to_vec(&body).unwrap();
-        let req_headers = json!([
-            {"name": "session-id", "value": client_session.as_bytes()},
-            {"name": "thread-id", "value": client_session.as_bytes()},
-            {"name": "x-codex-turn-state", "value": b"turn_sig_prev"},
-            {"name": "traceparent", "value": b"00-trace"}
-        ]);
+        let req_headers_json: Vec<Value> = ingress_headers
+            .iter()
+            .map(|h| json!({"name": h.name, "value": h.value}))
+            .collect();
 
         // 1. Stage::Request
         let req_call_id = base_id;
-        self.call_stage(
+        self.call_stage_with_headers(
             req_call_id,
             Stage::Request,
             HANDLE_METHOD,
             Some(request_id),
             None,
-            Some(client_session),
+            Some(ingress_headers.clone()),
             json!({
                 "settings_sources": null,
                 "request_id": request_id,
@@ -297,11 +313,11 @@ impl HostHarness {
                 "mount": "request",
                 "attempt_index": null,
                 "operation": "generate",
-                "protocol": "openai",
-                "endpoint": "/v1/responses",
+                "protocol": protocol,
+                "endpoint": if protocol == "chat_completions" { "/v1/chat/completions" } else { "/v1/responses" },
                 "transport": "http_sse",
                 "account_id": null,
-                "headers": req_headers
+                "headers": req_headers_json
             }),
             raw_bytes.clone(),
         )
@@ -313,19 +329,19 @@ impl HostHarness {
             ..
         } = next_req.message
         else {
-            panic!("expected request next callback");
+            panic!("expected request next callback, got {next_req:?}");
         };
         assert_eq!(method, NEXT_METHOD);
 
-        // 2. Stage::Attempt (nested inside Request next)
+        // 2. Stage::Attempt
         let att_call_id = base_id + 2;
-        self.call_stage(
+        self.call_stage_with_headers(
             att_call_id,
             Stage::Attempt,
             HANDLE_METHOD,
             Some(request_id),
             Some(account_id),
-            Some(client_session),
+            Some(ingress_headers.clone()),
             json!({
                 "settings_sources": null,
                 "request_id": request_id,
@@ -334,11 +350,11 @@ impl HostHarness {
                 "mount": "attempt",
                 "attempt_index": 1,
                 "operation": "generate",
-                "protocol": "openai",
-                "endpoint": "/v1/responses",
+                "protocol": protocol,
+                "endpoint": if protocol == "chat_completions" { "/v1/chat/completions" } else { "/v1/responses" },
                 "transport": "http_sse",
                 "account_id": account_id,
-                "headers": req_headers
+                "headers": req_headers_json
             }),
             raw_bytes,
         )
@@ -347,7 +363,6 @@ impl HostHarness {
         let Message::Callback {
             id: att_next_id,
             method: att_method,
-            params: att_params,
             ..
         } = &next_att.message
         else {
@@ -359,44 +374,33 @@ impl HostHarness {
         } else {
             next_att.payload.clone()
         };
-        let _ = att_params;
 
-        // 3. Stage::Outbound (nested inside Attempt next)
+        // 3. Stage::Outbound
         let out_call_id = base_id + 4;
-        let (out_payload, mut out_headers) = if gzip_outbound {
+        let mut out_headers_vec: Vec<Value> = outbound_extra_headers
+            .iter()
+            .map(|h| json!({"name": h.name, "value": h.value}))
+            .collect();
+        let out_payload = if gzip_outbound {
             let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&attempt_body).unwrap();
             let gz = enc.finish().unwrap();
-            (
-                gz,
-                vec![
-                    json!({"name": "content-encoding", "value": b"gzip"}),
-                    json!({"name": "session-id", "value": client_session.as_bytes()}),
-                    json!({"name": "x-codex-turn-state", "value": b"turn_sig_prev"}),
-                    json!({"name": "traceparent", "value": b"00-trace"}),
-                ],
-            )
+            out_headers_vec.push(json!({"name": "content-encoding", "value": b"gzip"}));
+            gz
         } else {
-            (
-                attempt_body,
-                vec![
-                    json!({"name": "session-id", "value": client_session.as_bytes()}),
-                    json!({"name": "x-codex-turn-state", "value": b"turn_sig_prev"}),
-                ],
-            )
+            attempt_body
         };
-        let _ = &mut out_headers;
-        self.call_stage(
+        self.call_stage_with_headers(
             out_call_id,
             Stage::Outbound,
             HANDLE_METHOD,
             Some(request_id),
             Some(account_id),
-            Some(client_session),
+            Some(ingress_headers),
             json!({
                 "request": {
                     "target": { "kind": "http", "method": "POST", "uri": "https://api.openai.com/v1/responses" },
-                    "headers": out_headers
+                    "headers": out_headers_vec
                 },
                 "metadata": {
                     "request_id": request_id,
@@ -445,7 +449,7 @@ impl HostHarness {
 
         let empty_mw_resp = json!({
             "response": "resp-handle",
-            "protocol": "openai",
+            "protocol": protocol,
             "status": 200,
             "headers": []
         });
@@ -511,6 +515,53 @@ impl HostHarness {
         assert!(matches!(obs_done.message, Message::Result { id, .. } if id == obs_id));
 
         (wire_body, wire_headers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn(
+        &mut self,
+        base_id: u64,
+        request_id: &str,
+        client_key: &str,
+        client_session: &str,
+        account_id: &str,
+        body: Value,
+        turn_state: Option<&str>,
+        gzip_outbound: bool,
+    ) -> (Value, Vec<MiddlewareHeader>) {
+        let mut ingress = vec![
+            MiddlewareHeader {
+                name: "session-id".into(),
+                value: client_session.as_bytes().to_vec(),
+            },
+            MiddlewareHeader {
+                name: "thread-id".into(),
+                value: client_session.as_bytes().to_vec(),
+            },
+            MiddlewareHeader {
+                name: "traceparent".into(),
+                value: b"00-trace".to_vec(),
+            },
+        ];
+        if let Some(ts) = turn_state {
+            ingress.push(MiddlewareHeader {
+                name: "x-codex-turn-state".into(),
+                value: ts.as_bytes().to_vec(),
+            });
+        }
+        let outbound = ingress.clone();
+        self.run_turn_with_headers(
+            base_id,
+            request_id,
+            client_key,
+            "openai",
+            ingress,
+            outbound,
+            account_id,
+            body,
+            gzip_outbound,
+        )
+        .await
     }
 
     async fn shutdown(mut self) {
@@ -618,95 +669,453 @@ async fn compiled_binary_process_handshakes_and_registers_all_four_capabilities(
 }
 
 #[tokio::test]
-async fn e2e_pool_rotation_same_owner_cache_and_a_to_b_to_a_return_switch() {
-    let mut h = HostHarness::start(json!({ "mode": "pool_rotation" })).await;
-    let payload = || {
-        json!({
-            "model": "gpt-5-codex",
-            "store": false,
-            "stream": true,
-            "prompt_cache_key": "client-orig-session",
-            "internal_chat_message_metadata_passthrough": {"tool_results": ["x"]},
-            "input": [
-                {"id": "msg_old", "type": "message", "role": "user", "content": "hello"},
-                {"id": "rs_old", "type": "reasoning", "encrypted_content": "ENC_BLOB"},
-                {"id": "fc_old", "type": "function_call", "name": "ls", "arguments": "{}", "call_id": "c1"},
-                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
-            ]
-        })
-    };
+async fn e2e_foreign_session_strictly_rejected_at_request_stage_with_custom_chinese_message() {
+    let mut h = HostHarness::start(json!({})).await;
 
-    // Turn 1 on acct-a -> epoch 1, fresh UUID u1
+    // 1. External Account A Responses multi-turn arrives with zero birth record in our ledger.
+    let foreign_responses = serde_json::to_vec(&json!({
+        "model": "gpt-5-codex",
+        "store": false,
+        "input": [
+            {"role": "developer", "content": "sys"},
+            {"id": "msg_ext_1", "role": "user", "content": "help me fix bug"},
+            {"id": "rs_ext_1", "type": "reasoning", "encrypted_content": "ENC_FROM_EXT_A"},
+            {"id": "msg_ext_2", "role": "assistant", "content": "Sure, checking now."},
+            {"role": "user", "content": "continue"}
+        ]
+    }))
+    .unwrap();
+
+    h.call_stage_with_headers(
+        1,
+        Stage::Request,
+        HANDLE_METHOD,
+        Some("ext-req-1"),
+        None,
+        Some(vec![
+            MiddlewareHeader {
+                name: "session-id".into(),
+                value: b"ext-session-a".to_vec(),
+            },
+            MiddlewareHeader {
+                name: "x-codex-turn-state".into(),
+                value: b"turn_state_from_ext_a".to_vec(),
+            },
+        ]),
+        json!({
+            "settings_sources": null,
+            "request_id": "ext-req-1",
+            "client_key_id": "key-1",
+            "account_group_ids": [],
+            "mount": "request",
+            "attempt_index": null,
+            "operation": "generate",
+            "protocol": "openai",
+            "endpoint": "/v1/responses",
+            "transport": "http_sse",
+            "account_id": null,
+            "headers": [
+                {"name": "session-id", "value": b"ext-session-a"},
+                {"name": "x-codex-turn-state", "value": b"turn_state_from_ext_a"}
+            ]
+        }),
+        foreign_responses,
+    )
+    .await;
+
+    // Must return HTTP 409 immediately at Stage::Request (zero next calls, zero account leases!)
+    let res = h.drive_until_next_or_result().await;
+    let Message::Result { id: 1, result } = res.message else {
+        panic!("expected immediate 409 at Request stage, got {res:?}");
+    };
+    assert_eq!(result["status"], 409);
+    let stream = h.recv().await;
+    let body_frame = MiddlewareBodyFrame::decode(&stream.payload).unwrap();
+    let err_json: Value = serde_json::from_slice(&body_frame.payload).unwrap();
+    assert_eq!(err_json["error"]["code"], "foreign_session_rejected");
+    assert_eq!(err_json["error"]["param"], "foreign_session_not_registered");
+    assert_eq!(
+        err_json["error"]["message"],
+        DEFAULT_FOREIGN_SESSION_MESSAGE
+    );
+    assert!(matches!(
+        h.recv().await.message,
+        Message::End { id: 1, error: None }
+    ));
+    // Ledger must remain completely empty (no pollution from rejected foreign session).
+    assert!(h.store.is_empty());
+
+    // 2. External stateless Chat Completions multi-turn (no session-id header) is also caught!
+    let foreign_chat = serde_json::to_vec(&json!({
+        "model": "gpt-5-codex",
+        "messages": [
+            {"role": "user", "content": "external chat turn 1"},
+            {"role": "assistant", "content": "external reply"},
+            {"role": "user", "content": "continue on your pool"}
+        ]
+    }))
+    .unwrap();
+    h.call_stage_with_headers(
+        11,
+        Stage::Request,
+        HANDLE_METHOD,
+        Some("ext-chat-1"),
+        None,
+        Some(Vec::new()),
+        json!({
+            "settings_sources": null,
+            "request_id": "ext-chat-1",
+            "client_key_id": "key-1",
+            "account_group_ids": [],
+            "mount": "request",
+            "attempt_index": null,
+            "operation": "generate",
+            "protocol": "chat_completions",
+            "endpoint": "/v1/chat/completions",
+            "transport": "http_sse",
+            "account_id": null,
+            "headers": []
+        }),
+        foreign_chat,
+    )
+    .await;
+    let chat_res = h.drive_until_next_or_result().await;
+    let Message::Result { id: 11, result } = chat_res.message else {
+        panic!("expected 409 for foreign chat completions");
+    };
+    assert_eq!(result["status"], 409);
+    let chat_stream = h.recv().await;
+    let chat_frame = MiddlewareBodyFrame::decode(&chat_stream.payload).unwrap();
+    let chat_err: Value = serde_json::from_slice(&chat_frame.payload).unwrap();
+    assert_eq!(chat_err["error"]["code"], "foreign_session_rejected");
+    assert_eq!(
+        chat_err["error"]["message"],
+        DEFAULT_FOREIGN_SESSION_MESSAGE
+    );
+    assert!(matches!(
+        h.recv().await.message,
+        Message::End {
+            id: 11,
+            error: None
+        }
+    ));
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_pool_cutover_b_to_c_cleans_and_turn3_blocks_old_reasoning_and_host_correlation_leak() {
+    let mut h = HostHarness::start(json!({ "mode": "pool_rotation" })).await;
+
+    // Turn 1: Brand-new conversation born on acct-b
+    let turn1_body = json!({
+        "model": "gpt-5-codex",
+        "store": false,
+        "stream": true,
+        "prompt_cache_key": "client-orig-session",
+        "input": [
+            {"role": "developer", "content": "system prompt"},
+            {"role": "user", "content": "first question"}
+        ]
+    });
     let (b1, hdr1) = h
         .run_turn(
             1,
             "req-1",
             "key-1",
             "client-orig-session",
-            "acct-a",
-            payload(),
+            "acct-b",
+            turn1_body,
+            None,
             false,
         )
         .await;
     let u1 = b1["prompt_cache_key"].as_str().unwrap().to_owned();
     assert_ne!(u1, "client-orig-session");
     assert_eq!(header_str(&hdr1, "session-id"), Some(u1.as_str()));
-    assert!(header_str(&hdr1, "x-codex-turn-state").is_none());
 
-    // Turn 2 on SAME acct-a -> keeps exact UUID u1 AND preserves encrypted reasoning!
+    // Turn 2: Switches acct-b -> acct-c (gzip outbound + full clean-room cutover!)
+    let git_xml = "<external_codex_git_state><environment_context><git>{\"sessionId\":\"host-client-key-uuid\",\"threadId\":\"host-client-key-uuid\",\"branch\":\"main\"}</git></environment_context></external_codex_git_state>";
+    let turn2_body = json!({
+        "model": "gpt-5-codex",
+        "store": false,
+        "stream": true,
+        "prompt_cache_key": "host-client-key-uuid",
+        "internal_chat_message_metadata_passthrough": {"tool_results": ["from-b"]},
+        "input": [
+            {"role": "developer", "content": "system prompt"},
+            {"id": "msg_u1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": git_xml}, {"type": "input_text", "text": "first question"}]},
+            {"id": "rs_b1", "type": "reasoning", "encrypted_content": "ENC_FROM_B"},
+            {"id": "fc_b1", "type": "function_call", "name": "ls", "arguments": "{}", "call_id": "c1"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"id": "msg_b1", "type": "message", "role": "assistant", "status": "completed", "content": "answer from b"},
+            {"id": "msg_u2", "type": "message", "role": "user", "content": "second question"}
+        ]
+    });
+    let turn2_ingress = vec![
+        MiddlewareHeader {
+            name: "session-id".into(),
+            value: b"client-orig-session".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "thread-id".into(),
+            value: b"client-orig-session".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-state".into(),
+            value: b"turn_state_b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-window-id".into(),
+            value: b"client-orig-session:2".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-parent-thread-id".into(),
+            value: b"parent-b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-thread-id".into(),
+            value: b"raw-bypass-thread".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "conversation-id".into(),
+            value: b"raw-bypass-conv".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "traceparent".into(),
+            value: b"00-trace-b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-metadata".into(),
+            value: br#"{"session_id":"client-orig-session","window_id":"client-orig-session:2","turn_state":"turn_state_b","parent_thread_id":"parent-b"}"#.to_vec(),
+        },
+    ];
+    // Simulate CPR host correlation.rs re-injecting ClientKey-scoped IDs before Stage::Outbound!
+    let turn2_outbound_from_host = vec![
+        MiddlewareHeader {
+            name: "session-id".into(),
+            value: b"host-client-key-uuid".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-window-id".into(),
+            value: b"host-client-key-uuid:2".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-parent-thread-id".into(),
+            value: b"parent-b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-thread-id".into(),
+            value: b"raw-bypass-thread".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "conversation-id".into(),
+            value: b"raw-bypass-conv".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-state".into(),
+            value: b"turn_state_b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "traceparent".into(),
+            value: b"00-trace-b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-metadata".into(),
+            value: br#"{"session_id":"host-client-key-uuid","window_id":"host-client-key-uuid:2","turn_state":"turn_state_b","parent_thread_id":"parent-b"}"#.to_vec(),
+        },
+    ];
+
     let (b2, hdr2) = h
-        .run_turn(
+        .run_turn_with_headers(
             11,
             "req-2",
             "key-1",
-            "client-orig-session",
-            "acct-a",
-            payload(),
-            false,
-        )
-        .await;
-    assert_eq!(b2["prompt_cache_key"], u1);
-    assert_eq!(header_str(&hdr2, "session-id"), Some(u1.as_str()));
-    assert_eq!(b2["input"].as_array().unwrap().len(), 4);
-    assert_eq!(
-        header_str(&hdr2, "x-codex-turn-state"),
-        Some("turn_sig_prev")
-    );
-
-    // Turn 3 rotates to acct-b (with gzip outbound) -> epoch 2, new UUID u2 != u1, strips reasoning!
-    let (b3, hdr3) = h
-        .run_turn(
-            21,
-            "req-3",
-            "key-1",
-            "client-orig-session",
-            "acct-b",
-            payload(),
+            "openai",
+            turn2_ingress,
+            turn2_outbound_from_host,
+            "acct-c",
+            turn2_body,
             true,
         )
         .await;
-    let u2 = b3["prompt_cache_key"].as_str().unwrap().to_owned();
+    let u2 = b2["prompt_cache_key"].as_str().unwrap().to_owned();
     assert_ne!(u2, u1);
-    assert_eq!(header_str(&hdr3, "session-id"), Some(u2.as_str()));
-    assert!(header_str(&hdr3, "x-codex-turn-state").is_none());
-    assert!(header_str(&hdr3, "traceparent").is_none());
-    assert_eq!(b3["input"].as_array().unwrap().len(), 3);
+    assert_ne!(u2, "host-client-key-uuid");
+    assert_eq!(header_str(&hdr2, "session-id"), Some(u2.as_str()));
+    assert_eq!(
+        header_str(&hdr2, "x-codex-window-id"),
+        Some(format!("{u2}:2").as_str())
+    );
+    assert!(header_str(&hdr2, "x-codex-turn-state").is_none());
+    assert!(header_str(&hdr2, "x-codex-parent-thread-id").is_none());
+    assert!(header_str(&hdr2, "x-codex-thread-id").is_none());
+    assert!(header_str(&hdr2, "conversation-id").is_none());
+    assert!(header_str(&hdr2, "traceparent").is_none());
+    let tm2: Value =
+        serde_json::from_str(header_str(&hdr2, "x-codex-turn-metadata").unwrap()).unwrap();
+    assert_eq!(tm2["session_id"], u2);
+    assert_eq!(tm2["window_id"], format!("{u2}:2"));
+    assert!(tm2.get("turn_state").is_none());
+    assert!(tm2.get("parent_thread_id").is_none());
+    // Reasoning from B stripped, 6 items remain, Desktop Git XML updated, prose untouched!
+    let items2 = b2["input"].as_array().unwrap();
+    assert_eq!(items2.len(), 6);
+    assert!(
+        items2[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&u2)
+    );
+    assert_eq!(items2[1]["content"][1]["text"], "first question");
+    assert_eq!(items2[4]["content"], "answer from b");
+    assert_eq!(items2[5]["content"], "second question");
 
-    // Turn 4 switches BACK to acct-a (A -> B -> A) -> epoch 3, brand-new UUID u3 != u1 && u3 != u2!
+    // Turn 3: Stays on acct-c (same owner!). Client resends FULL transcript including B's old
+    // ENC_FROM_B + msg_b1 alongside C's new ENC_FROM_C + msg_c2, and host re-injects ClientKey IDs!
+    let turn3_body = json!({
+        "model": "gpt-5-codex",
+        "store": false,
+        "stream": true,
+        "prompt_cache_key": "host-client-key-uuid",
+        "input": [
+            {"role": "developer", "content": "system prompt"},
+            {"id": "msg_u1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": git_xml}, {"type": "input_text", "text": "first question"}]},
+            {"id": "rs_b1", "type": "reasoning", "encrypted_content": "ENC_FROM_B"},
+            {"id": "fc_b1", "type": "function_call", "name": "ls", "arguments": "{}", "call_id": "c1"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"id": "msg_b1", "type": "message", "role": "assistant", "status": "completed", "content": "answer from b"},
+            {"id": "msg_u2", "type": "message", "role": "user", "content": "second question"},
+            {"id": "rs_c2", "type": "reasoning", "encrypted_content": "ENC_FROM_C"},
+            {"id": "msg_c2", "type": "message", "role": "assistant", "status": "completed", "content": "answer from c"},
+            {"role": "user", "content": "third question"}
+        ]
+    });
+    let turn3_ingress = vec![
+        MiddlewareHeader {
+            name: "session-id".into(),
+            value: b"client-orig-session".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-state".into(),
+            value: b"turn_state_from_c".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-window-id".into(),
+            value: b"client-orig-session:3".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-parent-thread-id".into(),
+            value: b"parent-b".to_vec(),
+        },
+    ];
+    let turn3_outbound_from_host = vec![
+        MiddlewareHeader {
+            name: "session-id".into(),
+            value: b"host-client-key-uuid".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-window-id".into(),
+            value: b"host-client-key-uuid:3".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-parent-thread-id".into(),
+            value: b"parent-b".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-state".into(),
+            value: b"turn_state_from_c".to_vec(),
+        },
+        MiddlewareHeader {
+            name: "x-codex-turn-metadata".into(),
+            value: br#"{"session_id":"host-client-key-uuid","window_id":"host-client-key-uuid:3","parent_thread_id":"parent-b"}"#.to_vec(),
+        },
+    ];
+
+    let (b3, hdr3) = h
+        .run_turn_with_headers(
+            21,
+            "req-3",
+            "key-1",
+            "openai",
+            turn3_ingress,
+            turn3_outbound_from_host,
+            "acct-c",
+            turn3_body,
+            false,
+        )
+        .await;
+    // Same UUID u2 for 100% cache hit!
+    assert_eq!(b3["prompt_cache_key"], u2);
+    assert_eq!(header_str(&hdr3, "session-id"), Some(u2.as_str()));
+    assert_eq!(
+        header_str(&hdr3, "x-codex-window-id"),
+        Some(format!("{u2}:3").as_str())
+    );
+    assert_eq!(
+        header_str(&hdr3, "x-codex-turn-state"),
+        Some("turn_state_from_c")
+    );
+    // Parent thread ID from B stays stripped even on Turn 3!
+    assert!(header_str(&hdr3, "x-codex-parent-thread-id").is_none());
+    let tm3: Value =
+        serde_json::from_str(header_str(&hdr3, "x-codex-turn-metadata").unwrap()).unwrap();
+    assert_eq!(tm3["session_id"], u2);
+    assert_eq!(tm3["window_id"], format!("{u2}:3"));
+    assert!(tm3.get("parent_thread_id").is_none());
+
+    // B's ENC_FROM_B and old msg_b1 ID are STILL stripped on Turn 3, while C's ENC_FROM_C & msg_c2 are preserved!
+    let items3 = b3["input"].as_array().unwrap();
+    assert_eq!(items3.len(), 9);
+    assert!(
+        items3
+            .iter()
+            .all(|it| it.get("encrypted_content") != Some(&json!("ENC_FROM_B")))
+    );
+    assert!(items3[1].get("id").is_none());
+    assert!(items3[4].get("id").is_none());
+    assert_eq!(items3[6]["encrypted_content"], "ENC_FROM_C");
+    assert_eq!(items3[7]["id"], "msg_c2");
+    assert!(
+        items3[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&u2)
+    );
+
+    // Turn 4: Switches BACK acct-c -> acct-b (B -> C -> B) -> brand-new UUID u3 (never resurrects u1!)
+    let turn4_body = json!({
+        "model": "gpt-5-codex",
+        "input": [
+            {"role": "developer", "content": "system prompt"},
+            {"role": "user", "content": "first question"},
+            {"id": "rs_c2", "type": "reasoning", "encrypted_content": "ENC_FROM_C"},
+            {"id": "msg_c2", "role": "assistant", "content": "answer from c"},
+            {"role": "user", "content": "fourth question"}
+        ]
+    });
     let (b4, _) = h
         .run_turn(
             31,
             "req-4",
             "key-1",
             "client-orig-session",
-            "acct-a",
-            payload(),
+            "acct-b",
+            turn4_body,
+            Some("turn_state_from_c"),
             false,
         )
         .await;
     let u3 = b4["prompt_cache_key"].as_str().unwrap().to_owned();
     assert_ne!(u3, u1);
     assert_ne!(u3, u2);
+    assert!(
+        b4["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|it| it.get("type") != Some(&json!("reasoning")))
+    );
 
     h.shutdown().await;
 }
@@ -718,15 +1127,12 @@ async fn e2e_carpool_single_account_in_place_credential_cutover_and_retry_policy
         "credentialCacheTtlMs": 0
     }))
     .await;
-    let turn_body = json!({
-        "model": "gpt-5-codex",
-        "input": [
-            {"id": "msg_1", "type": "message", "role": "user", "content": "ping"},
-            {"id": "rs_1", "type": "reasoning", "encrypted_content": "ENC_CARPOOL_1"}
-        ]
-    });
 
-    // Turn 1 on (acct-shared, rev=1)
+    // Turn 1: fresh new conversation on (acct-shared, rev=1)
+    let turn1 = json!({
+        "model": "gpt-5-codex",
+        "input": [{"role": "user", "content": "ping"}]
+    });
     let (b1, _) = h
         .run_turn(
             1,
@@ -734,7 +1140,8 @@ async fn e2e_carpool_single_account_in_place_credential_cutover_and_retry_policy
             "carpool-key",
             "sess-carpool",
             "acct-shared",
-            turn_body.clone(),
+            turn1,
+            None,
             false,
         )
         .await;
@@ -745,6 +1152,15 @@ async fn e2e_carpool_single_account_in_place_credential_cutover_and_retry_policy
         .insert("acct-shared".into(), (2, "org-carpool-2".into()));
 
     // Turn 2 on SAME account_id `acct-shared` detects credential cutover -> new UUID u2 != u1 & strips reasoning!
+    let turn2 = json!({
+        "model": "gpt-5-codex",
+        "input": [
+            {"id": "msg_1", "type": "message", "role": "user", "content": "ping"},
+            {"id": "rs_1", "type": "reasoning", "encrypted_content": "ENC_CARPOOL_1"},
+            {"id": "msg_2", "type": "message", "role": "assistant", "content": "pong"},
+            {"role": "user", "content": "ping 2"}
+        ]
+    });
     let (b2, _) = h
         .run_turn(
             11,
@@ -752,13 +1168,14 @@ async fn e2e_carpool_single_account_in_place_credential_cutover_and_retry_policy
             "carpool-key",
             "sess-carpool",
             "acct-shared",
-            turn_body,
+            turn2,
+            Some("turn_sig_1"),
             false,
         )
         .await;
     let u2 = b2["prompt_cache_key"].as_str().unwrap().to_owned();
     assert_ne!(u2, u1);
-    assert_eq!(b2["input"].as_array().unwrap().len(), 1);
+    assert_eq!(b2["input"].as_array().unwrap().len(), 3);
 
     // Retry policy in carpool_single stops even on NotSent 503
     h.call_stage(
@@ -796,18 +1213,27 @@ async fn e2e_carpool_single_account_in_place_credential_cutover_and_retry_policy
 }
 
 #[tokio::test]
-async fn e2e_unportable_continuation_rejected_on_switch_with_zero_outbound() {
+async fn e2e_unportable_continuation_semantic_compaction_and_body_omitted_rejected() {
     let mut h = HostHarness::start(json!({ "mode": "auto" })).await;
     let initial = json!({
         "model": "gpt-5-codex",
         "input": [{"role": "user", "content": "start"}]
     });
     let (b1, _) = h
-        .run_turn(1, "u-req-1", "k1", "ws-sess-1", "acct-a", initial, false)
+        .run_turn(
+            1,
+            "u-req-1",
+            "k1",
+            "ws-sess-1",
+            "acct-a",
+            initial,
+            None,
+            false,
+        )
         .await;
     let u1 = b1["prompt_cache_key"].as_str().unwrap().to_owned();
 
-    // Turn 2 arrives with previous_response_id delta and lands on acct-b -> rejected with 409 before next!
+    // 1. previous_response_id delta landing on acct-b -> rejected with 409 before next!
     let delta = serde_json::to_vec(&json!({
         "model": "gpt-5-codex",
         "previous_response_id": "resp_from_acct_a",
@@ -862,13 +1288,115 @@ async fn e2e_unportable_continuation_rejected_on_switch_with_zero_outbound() {
         }
     ));
 
-    // Original owner (acct-a) was NOT overwritten by the rejected acct-b attempt!
+    // 2. Semantic compaction via compaction_trigger on /v1/responses -> rejected 409 at Request stage!
+    let compact_body = serde_json::to_vec(&json!({
+        "model": "gpt-5-codex",
+        "input": [
+            {"role": "user", "content": "start"},
+            {"type": "compaction_trigger"}
+        ]
+    }))
+    .unwrap();
+    h.call_stage(
+        21,
+        Stage::Request,
+        HANDLE_METHOD,
+        Some("u-req-compact"),
+        None,
+        Some("ws-sess-1"),
+        json!({
+            "settings_sources": null,
+            "request_id": "u-req-compact",
+            "client_key_id": "k1",
+            "account_group_ids": [],
+            "mount": "request",
+            "attempt_index": null,
+            "operation": "generate",
+            "protocol": "openai",
+            "endpoint": "/v1/responses",
+            "transport": "http_sse",
+            "account_id": null,
+            "headers": [{"name": "session-id", "value": b"ws-sess-1"}]
+        }),
+        compact_body,
+    )
+    .await;
+    let c_res = h.drive_until_next_or_result().await;
+    let Message::Result { id: 21, result } = c_res.message else {
+        panic!("expected 409 on semantic compaction");
+    };
+    assert_eq!(result["status"], 409);
+    let c_stream = h.recv().await;
+    let c_frame = MiddlewareBodyFrame::decode(&c_stream.payload).unwrap();
+    let c_err: Value = serde_json::from_slice(&c_frame.payload).unwrap();
+    assert_eq!(c_err["error"]["code"], "compact_endpoint_isolated");
+    assert!(matches!(
+        h.recv().await.message,
+        Message::End {
+            id: 21,
+            error: None
+        }
+    ));
+
+    // 3. body_omitted == true -> fail-closed 409 on cutover (never fail-open!)
+    h.call_stage(
+        31,
+        Stage::Attempt,
+        HANDLE_METHOD,
+        Some("u-req-omitted"),
+        Some("acct-b"),
+        Some("ws-sess-1"),
+        json!({
+            "settings_sources": null,
+            "request_id": "u-req-omitted",
+            "client_key_id": "k1",
+            "account_group_ids": [],
+            "mount": "attempt",
+            "attempt_index": 1,
+            "operation": "generate",
+            "protocol": "openai",
+            "endpoint": "/v1/responses",
+            "transport": "http_sse",
+            "account_id": "acct-b",
+            "body_omitted": true,
+            "headers": [{"name": "session-id", "value": b"ws-sess-1"}]
+        }),
+        Vec::new(),
+    )
+    .await;
+    let o_res = h.drive_until_next_or_result().await;
+    let Message::Result { id: 31, result } = o_res.message else {
+        panic!("expected 409 on body_omitted cutover");
+    };
+    assert_eq!(result["status"], 409);
+    let o_stream = h.recv().await;
+    let o_frame = MiddlewareBodyFrame::decode(&o_stream.payload).unwrap();
+    let o_err: Value = serde_json::from_slice(&o_frame.payload).unwrap();
+    assert_eq!(o_err["error"]["param"], "body_omitted_unverifiable");
+    assert!(matches!(
+        h.recv().await.message,
+        Message::End {
+            id: 31,
+            error: None
+        }
+    ));
+
+    // Original owner (acct-a) was NOT overwritten by any rejected attempt!
     let reconnect = json!({
         "model": "gpt-5-codex",
         "input": [{"role": "user", "content": "start"}, {"role": "user", "content": "tomorrow"}]
     });
     let (b3, _) = h
-        .run_turn(21, "u-req-3", "k1", "ws-sess-1", "acct-a", reconnect, false)
+        .run_turn(
+            41,
+            "u-req-3",
+            "k1",
+            "ws-sess-1",
+            "acct-a",
+            reconnect,
+            None,
+            false,
+        )
         .await;
     assert_eq!(b3["prompt_cache_key"], u1);
 
@@ -876,8 +1404,32 @@ async fn e2e_unportable_continuation_rejected_on_switch_with_zero_outbound() {
 }
 
 #[tokio::test]
-async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() {
+async fn e2e_websocket_prewarm_and_outbound_envelope_and_stateless_chat_completions_birth() {
     let mut h = HostHarness::start(json!({})).await;
+
+    // 1. Fresh WebSocket prewarm (`generate: false`, empty `input: []`) succeeds on Turn 1!
+    let prewarm = json!({
+        "type": "response.create",
+        "response": {
+            "model": "gpt-5-codex",
+            "store": false,
+            "generate": false,
+            "input": []
+        }
+    });
+    let (pw_body, pw_hdrs) = h
+        .run_turn(
+            1, "ws-pw-1", "k-ws", "ws-orig", "acct-a", prewarm, None, false,
+        )
+        .await;
+    let u_pw = pw_body["response"]["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(u_pw, "ws-orig");
+    assert_eq!(header_str(&pw_hdrs, "session-id"), Some(u_pw.as_str()));
+
+    // 2. Direct Stage::Outbound WebSocket response.create cutover to acct-b rewrites envelope & headers!
     let ws_frame = serde_json::to_vec(&json!({
         "type": "response.create",
         "response": {
@@ -894,12 +1446,11 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
         }
     }))
     .unwrap();
-
     h.call_stage(
-        1,
+        11,
         Stage::Outbound,
         HANDLE_METHOD,
-        Some("ws-req-1"),
+        Some("ws-req-2"),
         Some("acct-b"),
         Some("ws-orig"),
         json!({
@@ -911,7 +1462,7 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
                 ]
             },
             "metadata": {
-                "request_id": "ws-req-1",
+                "request_id": "ws-req-2",
                 "client_key_id": "k-ws",
                 "account_group_ids": [],
                 "provider": "openai",
@@ -923,7 +1474,6 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
         ws_frame,
     )
     .await;
-
     let next_out = h.drive_until_next_or_result().await;
     let Message::Callback {
         id: next_id,
@@ -939,6 +1489,7 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
         .unwrap()
         .to_owned();
     assert_ne!(new_uuid, "ws-orig");
+    assert_ne!(new_uuid, u_pw);
     assert!(
         rewritten["response"]["client_metadata"]
             .get("x-codex-turn-state")
@@ -949,7 +1500,6 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
         serde_json::from_value(next_params["headers"].clone()).unwrap();
     assert_eq!(header_str(&out_hdrs, "session-id"), Some(new_uuid.as_str()));
     assert!(header_str(&out_hdrs, "x-codex-turn-state").is_none());
-
     h.send(Frame {
         message: Message::Result {
             id: *next_id,
@@ -960,7 +1510,51 @@ async fn e2e_websocket_outbound_rewrites_response_create_envelope_and_headers() 
     .await;
     assert!(matches!(
         h.recv().await.message,
-        Message::Result { id: 1, .. }
+        Message::Result { id: 11, .. }
     ));
+
+    // 3. Stateless Chat Completions born on our gateway (Turn 1 -> Turn 2 without session-id header) succeeds!
+    let chat1 = json!({
+        "model": "gpt-5-codex",
+        "messages": [{"role": "user", "content": "local stateless hello"}]
+    });
+    let (_, ch1) = h
+        .run_turn_with_headers(
+            21,
+            "chat-1",
+            "k-chat",
+            "chat_completions",
+            Vec::new(),
+            Vec::new(),
+            "acct-a",
+            chat1,
+            false,
+        )
+        .await;
+    let chat_uuid = header_str(&ch1, "session-id").unwrap().to_owned();
+
+    let chat2 = json!({
+        "model": "gpt-5-codex",
+        "messages": [
+            {"role": "user", "content": "local stateless hello"},
+            {"role": "assistant", "content": "hi there"},
+            {"role": "user", "content": "follow up"}
+        ]
+    });
+    let (_, ch2) = h
+        .run_turn_with_headers(
+            31,
+            "chat-2",
+            "k-chat",
+            "chat_completions",
+            Vec::new(),
+            Vec::new(),
+            "acct-a",
+            chat2,
+            false,
+        )
+        .await;
+    assert_eq!(header_str(&ch2, "session-id"), Some(chat_uuid.as_str()));
+
     h.shutdown().await;
 }

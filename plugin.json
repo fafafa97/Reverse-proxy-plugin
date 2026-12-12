@@ -3,12 +3,12 @@
   "publisher": "cpr",
   "name": "session-isolator",
   "displayName": "会话换号隔离器",
-  "version": "0.1.0",
-  "description": "双模式通用跨账号会话隔离与无损新建对话插件（兼容多号轮转池与单号拼车切号）",
+  "version": "0.2.0",
+  "description": "双模式通用跨账号会话隔离与无损新建对话插件（陌生会话本地严拒 + 池内换号全量协议净室清洗与缓存键重构）",
   "license": "Apache-2.0",
   "author": "fafafa97",
   "engines": {
-    "codex-proxy-rs": ">=3.33.0, <4.0.0"
+    "codex-proxy-rs": ">=3.63.1-rc.0, <4.0.0"
   },
   "main": "bin/session-isolator",
   "runtime": "trustedProcess",
@@ -66,8 +66,8 @@
       "sessionTtlSeconds": {
         "type": "integer",
         "minimum": 300,
-        "maximum": 604800,
-        "default": 86400
+        "maximum": 2592000,
+        "default": 604800
       },
       "maxSessionsPerBucket": {
         "type": "integer",
@@ -84,6 +84,16 @@
         "minimum": 0,
         "maximum": 60000,
         "default": 5000
+      },
+      "rejectForeignSessions": {
+        "type": "boolean",
+        "default": true
+      },
+      "foreignSessionMessage": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024,
+        "default": "此会话为陌生会话,为避免openai风控,烦请新建对话后 指出当前对话的深度链接或者会话id,桌面端用户可以右键当前会话然后选择复制深度链接,也可以在新窗口中描述当前任务,ai能够自己寻找聊天,了解当前会话内容"
       }
     }
   },
@@ -206,6 +216,31 @@
                   }
                 },
                 "updated_at_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "had_cutover": {
+                  "type": "boolean"
+                },
+                "tainted_ciphers": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 16,
+                    "maxLength": 16
+                  }
+                },
+                "tainted_ids": {
+                  "type": "array",
+                  "maxItems": 48,
+                  "items": {
+                    "type": "string",
+                    "minLength": 16,
+                    "maxLength": 16
+                  }
+                },
+                "tainted_prefix_len": {
                   "type": "integer",
                   "minimum": 0
                 }

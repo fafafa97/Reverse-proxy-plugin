@@ -22,13 +22,18 @@ use serde_json::Value;
 
 use crate::{
     AUTHOR_MANIFEST,
-    config::{Mode, PluginConfig},
-    guards::{compact_guard_with_policy, conflict_response},
-    history::{
-        apply_request_header_mutations, check_portability, rewrite_outbound_body,
-        sanitize_outbound_headers, sanitize_responses_value,
+    config::{CompactPolicy, Mode, PluginConfig},
+    guards::{
+        compact_conflict_response, compact_guard_with_policy, conflict_response,
+        foreign_session_response,
     },
-    ledger::{AttemptOutcome, SessionLedger, extract_raw_session_key, now_unix_ms},
+    history::{
+        TaintedHistory, apply_request_header_mutations_with_state, check_portability,
+        collect_tainted_history, detect_foreign_session, is_semantic_compaction,
+        rewrite_outbound_body_with_taint, sanitize_outbound_headers_with_state,
+        sanitize_responses_value_with_taint, target_object,
+    },
+    ledger::{AttemptOutcome, SessionLedger, extract_raw_session_key_for_protocol, now_unix_ms},
 };
 
 const MAX_ACTIVE_REQUESTS: usize = 4_096;
@@ -41,6 +46,7 @@ struct AttemptDecision {
     upstream_uuid: String,
     cutover: bool,
     tracked_session: bool,
+    tainted: TaintedHistory,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +54,8 @@ struct ActiveRequest {
     client_key_id: String,
     raw_session_key: Option<String>,
     portable: Result<(), &'static str>,
+    foreign_session: bool,
+    semantic_compaction: bool,
     tracked_bucket_session: Option<(String, String)>,
     last_attempt: Option<AttemptDecision>,
     created_at_ms: u64,
@@ -136,29 +144,104 @@ impl RuntimeState {
         }
     }
 
+    fn inspect_chat_bytes(bytes: &[u8]) -> (Option<Value>, Result<(), &'static str>) {
+        if bytes.is_empty() {
+            return (None, Err("full_input_required"));
+        }
+        match serde_json::from_slice::<Value>(bytes) {
+            Err(_) => (None, Err("invalid_history_json")),
+            Ok(val) => (Some(val), Ok(())),
+        }
+    }
+
+    fn input_array_len(json: Option<&Value>) -> usize {
+        json.and_then(target_object)
+            .and_then(|obj| obj.get("input"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
     async fn handle_request_stage(
         &self,
         call: RequestCall,
     ) -> Result<MiddlewareResult, PluginFault> {
         let now_ms = now_unix_ms()?;
         let head = &call.request.head;
+        let protocol = head.protocol.as_str();
+        if protocol != "openai" && protocol != "chat_completions" {
+            return call
+                .next
+                .run(call.request)
+                .await
+                .map(MiddlewareResult::Request);
+        }
+
         let ingress_headers = call
             .context
             .request
             .as_ref()
             .map_or(head.headers.as_slice(), |r| r.headers.as_slice());
 
-        let (parsed_json, portable) = if head.protocol == "openai" && !head.body_omitted {
-            Self::inspect_responses_bytes(&call.request.body)
-        } else if head.protocol == "chat_completions" {
-            // Chat Completions is stateless messages[] converted to Responses before Outbound.
-            (None, Ok(()))
+        let (parsed_json, portable, foreign_session, semantic_compaction) = if head.body_omitted {
+            (None, Err("body_omitted_unverifiable"), true, false)
+        } else if protocol == "openai" {
+            let (json, port) = Self::inspect_responses_bytes(&call.request.body);
+            let compact = is_semantic_compaction(ingress_headers, json.as_ref())
+                || is_semantic_compaction(&head.headers, json.as_ref());
+            let foreign = detect_foreign_session(ingress_headers, json.as_ref(), protocol)
+                || detect_foreign_session(&head.headers, json.as_ref(), protocol);
+            (json, port, foreign, compact)
         } else {
-            (None, Err("unsupported_protocol"))
+            let (json, port) = Self::inspect_chat_bytes(&call.request.body);
+            let foreign = detect_foreign_session(ingress_headers, json.as_ref(), protocol)
+                || detect_foreign_session(&head.headers, json.as_ref(), protocol);
+            (json, port, foreign, false)
         };
 
-        let raw_session_key = extract_raw_session_key(ingress_headers, parsed_json.as_ref())
-            .or_else(|| extract_raw_session_key(&head.headers, parsed_json.as_ref()));
+        // Fast-path semantic compaction block before account selection.
+        if semantic_compaction
+            && (self.config.compact_policy() == CompactPolicy::Reject
+                || !self.config.trust_client_key_isolation())
+        {
+            return Ok(compact_conflict_response(head.protocol.clone()).into());
+        }
+
+        let raw_session_key =
+            extract_raw_session_key_for_protocol(ingress_headers, parsed_json.as_ref(), protocol)
+                .or_else(|| {
+                    extract_raw_session_key_for_protocol(
+                        &head.headers,
+                        parsed_json.as_ref(),
+                        protocol,
+                    )
+                });
+
+        // Fast-path foreign session rejection (Scheme 1): block unregistered multi-turn sessions
+        // before account selection, lease acquisition, or Redis affinity mutation.
+        if self.config.reject_foreign_sessions() && foreign_session {
+            let known = if self.config.trust_client_key_isolation()
+                && let Some(raw_key) = raw_session_key.as_deref()
+            {
+                self.ledger
+                    .has_registered_session(
+                        &call.host,
+                        &self.config,
+                        &head.client_key_id,
+                        raw_key,
+                        now_ms,
+                    )
+                    .await?
+            } else {
+                false
+            };
+            if !known {
+                return Ok(foreign_session_response(
+                    head.protocol.clone(),
+                    self.config.foreign_session_message(),
+                )
+                .into());
+            }
+        }
 
         self.active.upsert_request(
             head.request_id.clone(),
@@ -166,6 +249,8 @@ impl RuntimeState {
                 client_key_id: head.client_key_id.clone(),
                 raw_session_key,
                 portable,
+                foreign_session,
+                semantic_compaction,
                 tracked_bucket_session: None,
                 last_attempt: None,
                 created_at_ms: now_ms,
@@ -202,13 +287,6 @@ impl RuntimeState {
                 .map(MiddlewareResult::Request);
         }
 
-        let (mut parsed_json, live_portable) =
-            if protocol == "openai" && !call.request.head.body_omitted {
-                Self::inspect_responses_bytes(&call.request.body)
-            } else {
-                (None, Ok(()))
-            };
-
         let ingress_headers = call
             .context
             .request
@@ -217,15 +295,42 @@ impl RuntimeState {
                 r.headers.as_slice()
             });
 
+        let (mut parsed_json, live_portable, live_foreign, live_compact) =
+            if call.request.head.body_omitted {
+                (None, Err("body_omitted_unverifiable"), true, false)
+            } else if protocol == "openai" {
+                let (json, port) = Self::inspect_responses_bytes(&call.request.body);
+                let compact = is_semantic_compaction(ingress_headers, json.as_ref())
+                    || is_semantic_compaction(&call.request.head.headers, json.as_ref());
+                let foreign = detect_foreign_session(ingress_headers, json.as_ref(), &protocol)
+                    || detect_foreign_session(&call.request.head.headers, json.as_ref(), &protocol);
+                (json, port, foreign, compact)
+            } else {
+                let (json, port) = Self::inspect_chat_bytes(&call.request.body);
+                let foreign = detect_foreign_session(ingress_headers, json.as_ref(), &protocol)
+                    || detect_foreign_session(&call.request.head.headers, json.as_ref(), &protocol);
+                (json, port, foreign, false)
+            };
+
         let active = self.active.get(&request_id).unwrap_or_else(|| {
-            let raw =
-                extract_raw_session_key(ingress_headers, parsed_json.as_ref()).or_else(|| {
-                    extract_raw_session_key(&call.request.head.headers, parsed_json.as_ref())
-                });
+            let raw = extract_raw_session_key_for_protocol(
+                ingress_headers,
+                parsed_json.as_ref(),
+                &protocol,
+            )
+            .or_else(|| {
+                extract_raw_session_key_for_protocol(
+                    &call.request.head.headers,
+                    parsed_json.as_ref(),
+                    &protocol,
+                )
+            });
             let entry = ActiveRequest {
                 client_key_id: call.request.head.client_key_id.clone(),
                 raw_session_key: raw,
                 portable: live_portable,
+                foreign_session: live_foreign,
+                semantic_compaction: live_compact,
                 tracked_bucket_session: None,
                 last_attempt: None,
                 created_at_ms: now_ms,
@@ -235,11 +340,24 @@ impl RuntimeState {
             entry
         });
 
-        let portability = if protocol == "openai" {
+        let semantic_compaction = live_compact || active.semantic_compaction;
+        if semantic_compaction
+            && (self.config.compact_policy() == CompactPolicy::Reject
+                || !self.config.trust_client_key_isolation())
+        {
+            return Ok(compact_conflict_response(protocol).into());
+        }
+
+        let portability = if call.request.head.body_omitted {
+            Err("body_omitted_unverifiable")
+        } else if protocol == "openai" {
             live_portable
         } else {
             active.portable
         };
+        let foreign_session = live_foreign || active.foreign_session;
+        let pre_cutover_taint = parsed_json.as_ref().map(collect_tainted_history);
+        let pre_cutover_input_len = Self::input_array_len(parsed_json.as_ref());
 
         let owner = self
             .ledger
@@ -262,12 +380,22 @@ impl RuntimeState {
                 &active.client_key_id,
                 active.raw_session_key.as_deref(),
                 portability,
+                foreign_session,
+                pre_cutover_taint.as_ref(),
+                pre_cutover_input_len,
                 owner,
                 now_ms,
             )
             .await?;
 
-        let (upstream_uuid, cutover, tracked) = match outcome {
+        let (upstream_uuid, cutover, tracked, tainted) = match outcome {
+            AttemptOutcome::RejectForeign => {
+                return Ok(foreign_session_response(
+                    protocol,
+                    self.config.foreign_session_message(),
+                )
+                .into());
+            }
             AttemptOutcome::Reject { reason } => {
                 return Ok(conflict_response(
                     protocol,
@@ -280,16 +408,46 @@ impl RuntimeState {
                 upstream_uuid,
                 cutover,
                 tracked,
+                tainted,
                 ..
-            } => (upstream_uuid, cutover, tracked),
+            } => (upstream_uuid, cutover, tracked, tainted),
         };
 
+        // Even under CompactPolicy::AllowSameOwner, never allow compaction across cutover/unknown.
+        if semantic_compaction && cutover {
+            if let Some((bucket_key, session_key)) = &tracked {
+                self.ledger
+                    .rollback_not_sent(
+                        &call.host,
+                        bucket_key,
+                        session_key,
+                        &request_id,
+                        attempt_index,
+                        now_ms,
+                    )
+                    .await;
+            }
+            return Ok(compact_conflict_response(protocol).into());
+        }
+
         let tracked_session = tracked.is_some();
-        apply_request_header_mutations(&mut call.request, &upstream_uuid, cutover, tracked_session);
+        apply_request_header_mutations_with_state(
+            &mut call.request,
+            &upstream_uuid,
+            cutover,
+            tainted.had_cutover,
+            tracked_session,
+        );
 
         if protocol == "openai"
             && let Some(json_body) = parsed_json.as_mut()
-            && sanitize_responses_value(json_body, &upstream_uuid, cutover, tracked_session)
+            && sanitize_responses_value_with_taint(
+                json_body,
+                &upstream_uuid,
+                cutover,
+                tracked_session,
+                &tainted,
+            )
         {
             let encoded = serde_json::to_vec(json_body).map_err(|_| {
                 PluginFault::new(ErrorCode::Fault, "failed to encode sanitized request JSON")
@@ -306,6 +464,7 @@ impl RuntimeState {
                 upstream_uuid,
                 cutover,
                 tracked_session,
+                tainted,
             },
         );
 
@@ -347,7 +506,7 @@ impl RuntimeState {
         } else {
             // Fallback when Outbound is invoked directly or after Chat->Responses conversion
             // without a matching Attempt decision record.
-            let (_, port) = Self::inspect_responses_bytes(&call.request.body);
+            let (parsed_json, port) = Self::inspect_responses_bytes(&call.request.body);
             let ingress_headers = call
                 .context
                 .request
@@ -355,7 +514,40 @@ impl RuntimeState {
                 .map_or(call.request.head.headers.as_slice(), |r| {
                     r.headers.as_slice()
                 });
-            let raw_key = extract_raw_session_key(ingress_headers, None);
+            let compact = is_semantic_compaction(ingress_headers, parsed_json.as_ref())
+                || is_semantic_compaction(&call.request.head.headers, parsed_json.as_ref());
+            if compact
+                && (self.config.compact_policy() == CompactPolicy::Reject
+                    || !self.config.trust_client_key_isolation())
+            {
+                return Err(PluginFault {
+                    code: ErrorCode::Rejected,
+                    message: "semantic compaction blocked at outbound stage".into(),
+                    send_state: SendState::NotSent,
+                    http_status: Some(409),
+                    details: None,
+                });
+            }
+            let foreign = detect_foreign_session(ingress_headers, parsed_json.as_ref(), "openai")
+                || detect_foreign_session(
+                    &call.request.head.headers,
+                    parsed_json.as_ref(),
+                    "openai",
+                );
+            let raw_key = extract_raw_session_key_for_protocol(
+                ingress_headers,
+                parsed_json.as_ref(),
+                "openai",
+            )
+            .or_else(|| {
+                extract_raw_session_key_for_protocol(
+                    &call.request.head.headers,
+                    parsed_json.as_ref(),
+                    "openai",
+                )
+            });
+            let pre_cutover_taint = parsed_json.as_ref().map(collect_tainted_history);
+            let pre_cutover_input_len = Self::input_array_len(parsed_json.as_ref());
             let owner = self
                 .ledger
                 .resolve_owner(
@@ -376,11 +568,23 @@ impl RuntimeState {
                     &meta.client_key_id,
                     raw_key.as_deref(),
                     port,
+                    foreign,
+                    pre_cutover_taint.as_ref(),
+                    pre_cutover_input_len,
                     owner,
                     now_ms,
                 )
                 .await?;
             match outcome {
+                AttemptOutcome::RejectForeign => {
+                    return Err(PluginFault {
+                        code: ErrorCode::Rejected,
+                        message: self.config.foreign_session_message().to_owned(),
+                        send_state: SendState::NotSent,
+                        http_status: Some(409),
+                        details: None,
+                    });
+                }
                 AttemptOutcome::Reject { reason } => {
                     return Err(PluginFault {
                         code: ErrorCode::Rejected,
@@ -394,6 +598,7 @@ impl RuntimeState {
                     upstream_uuid,
                     cutover,
                     tracked,
+                    tainted,
                     ..
                 } => {
                     let tracked_session = tracked.is_some();
@@ -403,6 +608,7 @@ impl RuntimeState {
                         upstream_uuid,
                         cutover,
                         tracked_session,
+                        tainted,
                     };
                     if self.active.get(&meta.request_id).is_none() {
                         self.active.upsert_request(
@@ -411,6 +617,8 @@ impl RuntimeState {
                                 client_key_id: meta.client_key_id.clone(),
                                 raw_session_key: raw_key,
                                 portable: port,
+                                foreign_session: foreign,
+                                semantic_compaction: compact,
                                 tracked_bucket_session: tracked,
                                 last_attempt: Some(dec.clone()),
                                 created_at_ms: now_ms,
@@ -427,18 +635,20 @@ impl RuntimeState {
         };
 
         let mut request = call.request;
-        sanitize_outbound_headers(
+        sanitize_outbound_headers_with_state(
             &mut request.head.headers,
             &decision.upstream_uuid,
             decision.cutover,
+            decision.tainted.had_cutover,
             decision.tracked_session,
         );
-        if let Some(rewritten) = rewrite_outbound_body(
+        if let Some(rewritten) = rewrite_outbound_body_with_taint(
             &request.body,
             &mut request.head.headers,
             &decision.upstream_uuid,
             decision.cutover,
             decision.tracked_session,
+            &decision.tainted,
         )? {
             request.body = rewritten;
         }

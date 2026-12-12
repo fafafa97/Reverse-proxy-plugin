@@ -1,4 +1,5 @@
-//! Two-phase 256-bucket CAS session ledger, owner revision fingerprinting, and TTL maintenance.
+//! Two-phase 256-bucket CAS session ledger, owner revision fingerprinting,
+//! pre-cutover taint tracking, and TTL maintenance.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -26,12 +27,25 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::config::PluginConfig;
+use crate::{
+    config::PluginConfig,
+    history::{TaintedHistory, derive_fallback_session_key, target_object},
+};
 
 pub const NAMESPACE: &str = "session_ledger";
 const MAX_BYTES: usize = 30_720;
 const STALE_MS: u64 = 600_000;
 const MAX_OWNER_CACHE_ENTRIES: usize = 1_024;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +76,33 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<Flight>,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub had_cutover: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tainted_ciphers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tainted_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tainted_prefix_len: usize,
+}
+
+impl Entry {
+    #[must_use]
+    pub fn tainted_history(&self) -> TaintedHistory {
+        TaintedHistory {
+            had_cutover: self.had_cutover,
+            tainted_ciphers: self.tainted_ciphers.clone(),
+            tainted_ids: self.tainted_ids.clone(),
+            tainted_prefix_len: self.tainted_prefix_len,
+        }
+    }
+
+    fn apply_taint(&mut self, tainted: TaintedHistory) {
+        self.had_cutover = tainted.had_cutover;
+        self.tainted_ciphers = tainted.tainted_ciphers;
+        self.tainted_ids = tainted.tainted_ids;
+        self.tainted_prefix_len = tainted.tainted_prefix_len;
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +118,9 @@ pub enum AttemptOutcome {
         epoch: u64,
         cutover: bool,
         tracked: Option<(String, String)>,
+        tainted: TaintedHistory,
     },
+    RejectForeign,
     Reject {
         reason: &'static str,
     },
@@ -101,40 +144,111 @@ pub(crate) fn now_unix_ms() -> Result<u64, PluginFault> {
         .map_err(|_| invalid_state())
 }
 
-/// Extract the logical client conversation identifier from ingress headers or body.
+fn valid_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+}
+
+fn extract_from_turn_metadata_str(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    for key in ["session_id", "session-id", "thread_id", "thread-id"] {
+        if let Some(id) = obj.get(key).and_then(Value::as_str).and_then(valid_id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Extract the logical client conversation identifier from ingress headers, body metadata,
+/// or deterministic fallback key (for stateless clients omitting explicit session headers).
+#[must_use]
+pub fn extract_raw_session_key_for_protocol(
+    headers: &[MiddlewareHeader],
+    body: Option<&Value>,
+    protocol: &str,
+) -> Option<String> {
+    // 1. x-codex-turn-metadata JSON header (`session_id` / `thread_id`)
+    if let Some(header) = headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("x-codex-turn-metadata"))
+        && let Ok(text) = std::str::from_utf8(&header.value)
+        && let Some(id) = extract_from_turn_metadata_str(text)
+    {
+        return Some(id);
+    }
+
+    // 2. Explicit session/thread/conversation headers
+    for candidate in [
+        "session-id",
+        "session_id",
+        "thread-id",
+        "x-codex-thread-id",
+        "conversation-id",
+        "conversation_id",
+        "x-claude-code-session-id",
+    ] {
+        if let Some(header) = headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(candidate))
+            && let Ok(text) = std::str::from_utf8(&header.value)
+            && let Some(id) = valid_id(text)
+        {
+            return Some(id);
+        }
+    }
+
+    // 3. Body fields (`client_metadata`, `turn_metadata`, top-level IDs, `prompt_cache_key`)
+    if let Some(root) = body
+        && let Some(target) = target_object(root)
+    {
+        for container in ["client_metadata", "metadata"] {
+            if let Some(meta) = target.get(container).and_then(Value::as_object) {
+                for key in ["session_id", "session-id", "thread_id", "thread-id"] {
+                    if let Some(id) = meta.get(key).and_then(Value::as_str).and_then(valid_id) {
+                        return Some(id);
+                    }
+                }
+                for key in ["turnMetadata", "turn_metadata", "x-codex-turn-metadata"] {
+                    if let Some(raw) = meta.get(key).and_then(Value::as_str)
+                        && let Some(id) = extract_from_turn_metadata_str(raw)
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        for key in ["turnMetadata", "turn_metadata", "x-codex-turn-metadata"] {
+            if let Some(raw) = target.get(key).and_then(Value::as_str)
+                && let Some(id) = extract_from_turn_metadata_str(raw)
+            {
+                return Some(id);
+            }
+        }
+        for key in [
+            "session_id",
+            "thread_id",
+            "conversation_id",
+            "prompt_cache_key",
+        ] {
+            if let Some(id) = target.get(key).and_then(Value::as_str).and_then(valid_id) {
+                return Some(id);
+            }
+        }
+        if let Some(fallback) = derive_fallback_session_key(protocol, root) {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+/// Backwards-compatible wrapper defaulting to `"openai"` protocol.
 #[must_use]
 pub fn extract_raw_session_key(
     headers: &[MiddlewareHeader],
     body: Option<&Value>,
 ) -> Option<String> {
-    for candidate in ["session-id", "session_id", "thread-id", "x-codex-thread-id"] {
-        if let Some(header) = headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(candidate))
-            && let Ok(text) = std::str::from_utf8(&header.value)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() && trimmed.len() <= 256 {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(obj) = body.and_then(Value::as_object) {
-        let target = if obj.get("type").and_then(Value::as_str) == Some("response.create")
-            && let Some(nested) = obj.get("response").and_then(Value::as_object)
-        {
-            nested
-        } else {
-            obj
-        };
-        if let Some(cache_key) = target.get("prompt_cache_key").and_then(Value::as_str) {
-            let trimmed = cache_key.trim();
-            if !trimmed.is_empty() && trimmed.len() <= 256 {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+    extract_raw_session_key_for_protocol(headers, body, "openai")
 }
 
 /// Derive `(bucket_key, session_hash)` isolated by `(client_key_id, raw_session_key)`.
@@ -282,6 +396,31 @@ pub struct SessionLedger {
 }
 
 impl SessionLedger {
+    /// Read-only check at `Stage::Request` whether a session already has a live birth record in
+    /// our ledger (used to reject unregistered foreign multi-turn sessions before account selection).
+    ///
+    /// # Errors
+    ///
+    /// Propagates private state read/contract validation faults.
+    pub async fn has_registered_session(
+        &self,
+        host: &HostClient,
+        config: &PluginConfig,
+        client_key_id: &str,
+        raw_session_key: &str,
+        now_ms: u64,
+    ) -> Result<bool, PluginFault> {
+        let (bucket_key, session_key) = derive_session_key(client_key_id, raw_session_key);
+        let (bucket, _, _) = read_bucket(host, &bucket_key).await?;
+        let Some(entry) = bucket.sessions.get(&session_key) else {
+            return Ok(false);
+        };
+        if entry.in_flight.is_some() {
+            return Ok(true);
+        }
+        Ok(now_ms.saturating_sub(entry.updated_at_ms) <= config.ttl_ms())
+    }
+
     /// Resolve non-secret `(account_id, credential_fingerprint)` for the selected account.
     pub async fn resolve_owner(
         &self,
@@ -375,10 +514,16 @@ impl SessionLedger {
         client_key_id: &str,
         raw_session_key: Option<&str>,
         portability: Result<(), &'static str>,
+        foreign_session: bool,
+        pre_cutover_taint: Option<&TaintedHistory>,
+        pre_cutover_input_len: usize,
         target_owner: Owner,
         now_ms: u64,
     ) -> Result<AttemptOutcome, PluginFault> {
         if !config.trust_client_key_isolation() || raw_session_key.is_none() {
+            if config.reject_foreign_sessions() && foreign_session {
+                return Ok(AttemptOutcome::RejectForeign);
+            }
             return match portability {
                 Err(reason) => Ok(AttemptOutcome::Reject { reason }),
                 Ok(()) => Ok(AttemptOutcome::Proceed {
@@ -386,6 +531,7 @@ impl SessionLedger {
                     epoch: 1,
                     cutover: true,
                     tracked: None,
+                    tainted: TaintedHistory::default(),
                 }),
             };
         }
@@ -398,8 +544,11 @@ impl SessionLedger {
             let _ = prune(&mut bucket, now_ms, config)?;
 
             let existing = bucket.sessions.get(&session_key).cloned();
-            let (new_entry, cutover, epoch, upstream_uuid) = match existing {
+            let (new_entry, cutover, epoch, upstream_uuid, tainted_out) = match existing {
                 None => {
+                    if config.reject_foreign_sessions() && foreign_session {
+                        return Ok(AttemptOutcome::RejectForeign);
+                    }
                     if let Err(reason) = portability {
                         return Ok(AttemptOutcome::Reject { reason });
                     }
@@ -418,8 +567,12 @@ impl SessionLedger {
                             started_at_ms: now_ms,
                         }),
                         updated_at_ms: now_ms,
+                        had_cutover: false,
+                        tainted_ciphers: Vec::new(),
+                        tainted_ids: Vec::new(),
+                        tainted_prefix_len: 0,
                     };
-                    (entry, true, 1, uuid)
+                    (entry, true, 1, uuid, TaintedHistory::default())
                 }
                 Some(entry) => {
                     let conflict_in_flight = entry
@@ -431,6 +584,7 @@ impl SessionLedger {
                     if same_owner {
                         let uuid = entry.upstream_session_uuid.clone();
                         let ep = entry.epoch;
+                        let tainted = entry.tainted_history();
                         let updated = Entry {
                             incarnation_nonce: entry.incarnation_nonce,
                             active_owner: entry.active_owner,
@@ -445,8 +599,12 @@ impl SessionLedger {
                                 started_at_ms: now_ms,
                             }),
                             updated_at_ms: now_ms,
+                            had_cutover: entry.had_cutover,
+                            tainted_ciphers: entry.tainted_ciphers,
+                            tainted_ids: entry.tainted_ids,
+                            tainted_prefix_len: entry.tainted_prefix_len,
                         };
-                        (updated, false, ep, uuid)
+                        (updated, false, ep, uuid, tainted)
                     } else {
                         if let Err(reason) = portability {
                             return Ok(AttemptOutcome::Reject { reason });
@@ -456,7 +614,12 @@ impl SessionLedger {
                             .max(entry.in_flight.as_ref().map_or(0, |f| f.candidate_epoch));
                         let next_epoch = base_epoch.saturating_add(1).max(1);
                         let uuid = Uuid::now_v7().to_string();
-                        let updated = Entry {
+                        let mut merged_taint = entry.tainted_history();
+                        merged_taint.had_cutover = true;
+                        if let Some(new_taint) = pre_cutover_taint {
+                            merged_taint.merge_from(new_taint, pre_cutover_input_len);
+                        }
+                        let mut updated = Entry {
                             incarnation_nonce: entry.incarnation_nonce,
                             active_owner: None,
                             epoch: entry.epoch,
@@ -470,8 +633,13 @@ impl SessionLedger {
                                 started_at_ms: now_ms,
                             }),
                             updated_at_ms: now_ms,
+                            had_cutover: false,
+                            tainted_ciphers: Vec::new(),
+                            tainted_ids: Vec::new(),
+                            tainted_prefix_len: 0,
                         };
-                        (updated, true, next_epoch, uuid)
+                        updated.apply_taint(merged_taint.clone());
+                        (updated, true, next_epoch, uuid, merged_taint)
                     }
                 }
             };
@@ -486,6 +654,7 @@ impl SessionLedger {
                         epoch,
                         cutover,
                         tracked: Some((bucket_key, session_key)),
+                        tainted: tainted_out,
                     });
                 }
                 Err(e) if e.code == ErrorCode::Conflict && attempt < 7 => {
@@ -689,6 +858,10 @@ mod tests {
                 started_at_ms,
             }),
             updated_at_ms: updated,
+            had_cutover: false,
+            tainted_ciphers: Vec::new(),
+            tainted_ids: Vec::new(),
+            tainted_prefix_len: 0,
         }
     }
 

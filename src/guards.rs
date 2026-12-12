@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::config::CompactPolicy;
 
+const COMPACT_ERROR_MESSAGE: &str = "Standalone /responses/compact is disabled by cpr.session-isolator to prevent cross-account encrypted state leakage; send full conversation input instead.";
 const COMPACT_ERROR: &[u8] = br#"{"error":{"message":"Standalone /responses/compact is disabled by cpr.session-isolator to prevent cross-account encrypted state leakage; send full conversation input instead.","type":"conflict_error","code":"compact_endpoint_isolated"}}"#;
 
 /// Match origin-form or absolute-form `/responses/compact` and `/v1/responses/compact` URIs.
@@ -68,13 +69,16 @@ pub async fn compact_guard(call: HttpCall) -> Result<HttpResponse, PluginFault> 
     compact_guard_with_policy(call, CompactPolicy::Reject, true).await
 }
 
-/// Build a direct HTTP 409 Conflict `MiddlewareResponse` without calling downstream `next`.
-#[must_use]
-pub fn conflict_response(protocol: String, reason: &str, message: &str) -> MiddlewareResponse {
+fn direct_conflict(
+    protocol: String,
+    code: &str,
+    reason: &str,
+    message: &str,
+) -> MiddlewareResponse {
     let error = json!({
         "error": {
             "type": "conflict_error",
-            "code": "history_required_for_account_switch",
+            "code": code,
             "message": message,
             "param": reason,
         }
@@ -93,6 +97,40 @@ pub fn conflict_response(protocol: String, reason: &str, message: &str) -> Middl
                 true,
             )],
         ),
+    )
+}
+
+/// Build a direct HTTP 409 Conflict `MiddlewareResponse` without calling downstream `next`.
+#[must_use]
+pub fn conflict_response(protocol: String, reason: &str, message: &str) -> MiddlewareResponse {
+    direct_conflict(
+        protocol,
+        "history_required_for_account_switch",
+        reason,
+        message,
+    )
+}
+
+/// Build a direct HTTP 409 Conflict `MiddlewareResponse` for unregistered foreign sessions.
+#[must_use]
+pub fn foreign_session_response(protocol: String, message: &str) -> MiddlewareResponse {
+    direct_conflict(
+        protocol,
+        "foreign_session_rejected",
+        "foreign_session_not_registered",
+        message,
+    )
+}
+
+/// Build a direct HTTP 409 Conflict `MiddlewareResponse` for semantic compaction requests
+/// (`compaction_trigger` or `turn_metadata.request_kind == "compaction"`).
+#[must_use]
+pub fn compact_conflict_response(protocol: String) -> MiddlewareResponse {
+    direct_conflict(
+        protocol,
+        "compact_endpoint_isolated",
+        "compaction_requires_owner",
+        COMPACT_ERROR_MESSAGE,
     )
 }
 

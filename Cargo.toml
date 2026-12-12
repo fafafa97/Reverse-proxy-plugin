@@ -1,6 +1,6 @@
 [package]
 name = "cpr-session-isolator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -22,6 +22,7 @@ tokio = { version = "1.52.3", default-features = false, features = ["io-std", "m
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [dev-dependencies]
+semver = "1.0.28"
 tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints.rust]

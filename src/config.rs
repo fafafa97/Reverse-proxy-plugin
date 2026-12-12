@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Default user-facing message returned when an unregistered foreign multi-turn session is blocked.
+pub const DEFAULT_FOREIGN_SESSION_MESSAGE: &str = "此会话为陌生会话,为避免openai风控,烦请新建对话后 指出当前对话的深度链接或者会话id,桌面端用户可以右键当前会话然后选择复制深度链接,也可以在新窗口中描述当前任务,ai能够自己寻找聊天,了解当前会话内容";
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -30,6 +33,8 @@ struct Settings {
     max_sessions_per_bucket: usize,
     preserve_reasoning_plaintext_summary: bool,
     credential_cache_ttl_ms: u64,
+    reject_foreign_sessions: bool,
+    foreign_session_message: String,
 }
 
 impl Default for Settings {
@@ -38,10 +43,12 @@ impl Default for Settings {
             mode: Mode::Auto,
             trust_client_key_isolation: true,
             compact_policy: CompactPolicy::Reject,
-            session_ttl_seconds: 86_400,
+            session_ttl_seconds: 604_800,
             max_sessions_per_bucket: 32,
             preserve_reasoning_plaintext_summary: true,
             credential_cache_ttl_ms: 5_000,
+            reject_foreign_sessions: true,
+            foreign_session_message: DEFAULT_FOREIGN_SESSION_MESSAGE.to_owned(),
         }
     }
 }
@@ -62,9 +69,11 @@ impl PluginConfig {
             return Err("expected configuration object");
         }
         let settings = Settings::deserialize(value).map_err(|_| "invalid configuration")?;
-        if !(300..=604_800).contains(&settings.session_ttl_seconds)
+        if !(300..=2_592_000).contains(&settings.session_ttl_seconds)
             || !(4..=64).contains(&settings.max_sessions_per_bucket)
             || settings.credential_cache_ttl_ms > 60_000
+            || settings.foreign_session_message.trim().is_empty()
+            || settings.foreign_session_message.chars().count() > 1_024
         {
             return Err("configuration outside supported range");
         }
@@ -104,5 +113,15 @@ impl PluginConfig {
     #[must_use]
     pub const fn credential_cache_ttl_ms(&self) -> u64 {
         self.0.credential_cache_ttl_ms
+    }
+
+    #[must_use]
+    pub const fn reject_foreign_sessions(&self) -> bool {
+        self.0.reject_foreign_sessions
+    }
+
+    #[must_use]
+    pub fn foreign_session_message(&self) -> &str {
+        &self.0.foreign_session_message
     }
 }
