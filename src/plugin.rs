@@ -203,7 +203,7 @@ impl RuntimeState {
             && (self.config.compact_policy() == CompactPolicy::Reject
                 || !self.config.trust_client_key_isolation())
         {
-            return Ok(compact_conflict_response(head.protocol.clone()).into());
+            return Ok(compact_conflict_response(head.protocol.clone(), head.transport).into());
         }
 
         let raw_session_key =
@@ -237,6 +237,7 @@ impl RuntimeState {
             if !known {
                 return Ok(foreign_session_response(
                     head.protocol.clone(),
+                    head.transport,
                     self.config.foreign_session_message(),
                 )
                 .into());
@@ -279,6 +280,7 @@ impl RuntimeState {
         };
 
         let protocol = call.request.head.protocol.clone();
+        let transport = call.request.head.transport;
         if protocol != "openai" && protocol != "chat_completions" {
             return call
                 .next
@@ -345,7 +347,7 @@ impl RuntimeState {
             && (self.config.compact_policy() == CompactPolicy::Reject
                 || !self.config.trust_client_key_isolation())
         {
-            return Ok(compact_conflict_response(protocol).into());
+            return Ok(compact_conflict_response(protocol, transport).into());
         }
 
         let portability = if call.request.head.body_omitted {
@@ -392,6 +394,7 @@ impl RuntimeState {
             AttemptOutcome::RejectForeign => {
                 return Ok(foreign_session_response(
                     protocol,
+                    transport,
                     self.config.foreign_session_message(),
                 )
                 .into());
@@ -399,6 +402,7 @@ impl RuntimeState {
             AttemptOutcome::Reject { reason } => {
                 return Ok(conflict_response(
                     protocol,
+                    transport,
                     reason,
                     "Conversation cannot be safely isolated onto the target upstream account without full portable history; resend complete input without previous_response_id.",
                 )
@@ -427,7 +431,7 @@ impl RuntimeState {
                     )
                     .await;
             }
-            return Ok(compact_conflict_response(protocol).into());
+            return Ok(compact_conflict_response(protocol, transport).into());
         }
 
         let tracked_session = tracked.is_some();

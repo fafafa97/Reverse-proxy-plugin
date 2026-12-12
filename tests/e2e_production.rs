@@ -32,7 +32,7 @@ struct HostHarness {
 impl HostHarness {
     async fn start(configuration: Value) -> Self {
         let manifest = Manifest::from_author_slice(AUTHOR_MANIFEST).unwrap();
-        let (mut io, plugin_io) = tokio::io::duplex(262_144);
+        let (mut io, plugin_io) = tokio::io::duplex(1_048_576);
         let task = tokio::spawn(async move {
             let (reader, writer) = tokio::io::split(plugin_io);
             let session = PluginSession::accept(reader, writer, SessionConfig::default())
@@ -729,6 +729,10 @@ async fn e2e_foreign_session_strictly_rejected_at_request_stage_with_custom_chin
         panic!("expected immediate 409 at Request stage, got {res:?}");
     };
     assert_eq!(result["status"], 409);
+    assert_eq!(
+        result["body"],
+        json!({"kind": "stream", "framing": "raw_bytes"})
+    );
     let stream = h.recv().await;
     let body_frame = MiddlewareBodyFrame::decode(&stream.payload).unwrap();
     let err_json: Value = serde_json::from_slice(&body_frame.payload).unwrap();
@@ -784,6 +788,10 @@ async fn e2e_foreign_session_strictly_rejected_at_request_stage_with_custom_chin
         panic!("expected 409 for foreign chat completions");
     };
     assert_eq!(result["status"], 409);
+    assert_eq!(
+        result["body"],
+        json!({"kind": "stream", "framing": "raw_bytes"})
+    );
     let chat_stream = h.recv().await;
     let chat_frame = MiddlewareBodyFrame::decode(&chat_stream.payload).unwrap();
     let chat_err: Value = serde_json::from_slice(&chat_frame.payload).unwrap();
@@ -1269,6 +1277,10 @@ async fn e2e_unportable_continuation_semantic_compaction_and_body_omitted_reject
         panic!("expected immediate 409 without next callback");
     };
     assert_eq!(result["status"], 409);
+    assert_eq!(
+        result["body"],
+        json!({"kind": "stream", "framing": "json_document"})
+    );
     let stream = h.recv().await;
     let body_frame = MiddlewareBodyFrame::decode(&stream.payload).unwrap();
     let err_json: Value = serde_json::from_slice(&body_frame.payload).unwrap();
@@ -1326,6 +1338,10 @@ async fn e2e_unportable_continuation_semantic_compaction_and_body_omitted_reject
         panic!("expected 409 on semantic compaction");
     };
     assert_eq!(result["status"], 409);
+    assert_eq!(
+        result["body"],
+        json!({"kind": "stream", "framing": "raw_bytes"})
+    );
     let c_stream = h.recv().await;
     let c_frame = MiddlewareBodyFrame::decode(&c_stream.payload).unwrap();
     let c_err: Value = serde_json::from_slice(&c_frame.payload).unwrap();
@@ -1369,6 +1385,10 @@ async fn e2e_unportable_continuation_semantic_compaction_and_body_omitted_reject
         panic!("expected 409 on body_omitted cutover");
     };
     assert_eq!(result["status"], 409);
+    assert_eq!(
+        result["body"],
+        json!({"kind": "stream", "framing": "raw_bytes"})
+    );
     let o_stream = h.recv().await;
     let o_frame = MiddlewareBodyFrame::decode(&o_stream.payload).unwrap();
     let o_err: Value = serde_json::from_slice(&o_frame.payload).unwrap();
@@ -1555,6 +1575,97 @@ async fn e2e_websocket_prewarm_and_outbound_envelope_and_stateless_chat_completi
         )
         .await;
     assert_eq!(header_str(&ch2, "session-id"), Some(chat_uuid.as_str()));
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_direct_409_framing_matches_host_contract_across_transports_and_large_payload() {
+    let mut h = HostHarness::start(json!({})).await;
+    let large_context = "x".repeat(320 * 1024);
+
+    for (idx, (transport, expected_framing, payload_text)) in [
+        ("http_sse", "raw_bytes", large_context.as_str()),
+        ("http_json", "raw_bytes", "short"),
+        ("internal", "raw_bytes", "short"),
+        ("web_socket", "json_document", "short"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = (idx as u64) * 2 + 1;
+        let req_id = format!("framing-req-{idx}");
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-5-codex",
+            "store": false,
+            "input": [
+                {"role": "user", "content": payload_text},
+                {"id": "rs_ext_framing", "type": "reasoning", "encrypted_content": "ENC_FOREIGN"},
+                {"id": "msg_ext_framing", "role": "assistant", "content": "prior answer"},
+                {"role": "user", "content": "follow up"}
+            ]
+        }))
+        .unwrap();
+        if transport == "http_sse" {
+            assert!(body.len() > 320 * 1024);
+        }
+
+        h.call_stage_with_headers(
+            call_id,
+            Stage::Request,
+            HANDLE_METHOD,
+            Some(&req_id),
+            None,
+            Some(vec![MiddlewareHeader {
+                name: "session-id".into(),
+                value: format!("foreign-sess-{idx}").into_bytes(),
+            }]),
+            json!({
+                "settings_sources": null,
+                "settings": {},
+                "request_id": req_id,
+                "client_key_id": "key-framing",
+                "account_group_ids": ["grp-pool"],
+                "mount": "request",
+                "attempt_index": null,
+                "operation": "generate",
+                "protocol": "openai",
+                "endpoint": "/v1/responses",
+                "transport": transport,
+                "account_id": null,
+                "headers": [
+                    {"name": "session-id", "value": format!("foreign-sess-{idx}").into_bytes()}
+                ]
+            }),
+            body,
+        )
+        .await;
+
+        let res = h.drive_until_next_or_result().await;
+        let Message::Result { id, result } = res.message else {
+            panic!("expected immediate 409 for transport {transport}, got {res:?}");
+        };
+        assert_eq!(id, call_id);
+        assert_eq!(result["status"], 409);
+        assert_eq!(
+            result["body"],
+            json!({"kind": "stream", "framing": expected_framing}),
+            "transport={transport} must emit exact host-contract framing"
+        );
+        let stream = h.recv().await;
+        let frame = MiddlewareBodyFrame::decode(&stream.payload).unwrap();
+        assert!(frame.terminal);
+        let err_json: Value = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(err_json["error"]["code"], "foreign_session_rejected");
+        assert_eq!(
+            err_json["error"]["message"],
+            DEFAULT_FOREIGN_SESSION_MESSAGE
+        );
+        assert!(matches!(
+            h.recv().await.message,
+            Message::End { id: end_id, error: None } if end_id == call_id
+        ));
+    }
 
     h.shutdown().await;
 }

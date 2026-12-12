@@ -398,7 +398,12 @@ async fn unknown_owner_attempts_conflict_without_next_or_state_callbacks() {
         let id = i as u64 * 2 + 1;
         p.call_payload(id,Stage::Attempt,HANDLE_METHOD,json!({"settings_sources":null,"request_id":"req","client_key_id":"fixture-key","account_group_ids":[],"mount":"attempt","attempt_index":1,"operation":"generate","protocol":"openai","endpoint":"responses","transport":"http_json","account_id":"fixture-owner"}),serde_json::to_vec(&body).unwrap()).await;
         let f = p.recv().await;
-        assert_eq!(result(&f, id)["status"], 409);
+        let head = result(&f, id);
+        assert_eq!(head["status"], 409);
+        assert_eq!(
+            head["body"],
+            json!({"kind": "stream", "framing": "raw_bytes"})
+        );
         let f = p.recv().await;
         assert!(matches!(f.message,Message::Stream{id:reply,..} if reply==id));
         let frame = MiddlewareBodyFrame::decode(&f.payload).unwrap();

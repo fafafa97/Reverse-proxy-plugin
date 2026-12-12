@@ -49,7 +49,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cpr-session-isolator"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "flate2",
@@ -149,7 +149,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=cad1a9245e0442e01be334aaa808964dee105133#cad1a9245e0442e01be334aaa808964dee105133"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=0c8d3a596082c06169de72ea2c80fcb6725abd4f#0c8d3a596082c06169de72ea2c80fcb6725abd4f"
 dependencies = [
  "base64",
  "semver",

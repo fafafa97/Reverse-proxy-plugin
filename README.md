@@ -1,6 +1,6 @@
 # Reverse-Proxy Session Isolator Plugin (`cpr.session-isolator`)
 
-面向 `codex-proxy-rs`（CPR）网关的**零宿主侵入、双模式通用跨账号会话隔离与陌生会话严拒插件**（当前版本 `v0.2.0`）。
+面向 `codex-proxy-rs`（CPR）网关的**零宿主侵入、双模式通用跨账号会话隔离与陌生会话严拒插件**（当前版本 `v0.2.1`）。
 
 兼容 **多活轮转号池 + 排班（Rotating Multi-Account Pool & Schedules）** 与 **多人拼车单活共享号（Shared Single-Active Cutover）** 两种主流部署拓扑：
 - **外部陌生会话（`A → C`）严拒**：账本无出生记录且已含多轮历史/密文/旧状态头的请求，在 `Stage::Request` 本地直接返回 `409 Conflict`（**0 字节出站、0 账号租约**），提示用户新建对话并用深度链接/会话 ID/任务描述续接；
@@ -15,15 +15,15 @@
 
 ### 方式一：从 GitHub Release 在线安装（推荐）
 1. 打开 CPR 管理后台 -> **插件管理** -> **安装插件** -> 选择 **GitHub Release**。
-2. 仓库地址填写：`fafafa97/Reverse-proxy-plugin`（标签选择 `v0.2.0` 或留空获取最新发行版）。
+2. 仓库地址填写：`fafafa97/Reverse-proxy-plugin`（标签选择 `v0.2.1` 或留空获取最新发行版）。
 3. 在查询出的发行资产列表中，选择与你运行 CPR 的机器一致的目标架构包并确认安装。
 4. 安装完成后，所有配置项均内置安全默认值，CPR 会自动创建并启用默认实例。
 
 ### 方式二：下载预编译 `.tar.gz` 本地上传安装
 1. 下载或本地打包对应架构的 `.tar.gz` 文件（**不要解压**）：
-   - Linux x86_64 / Docker 容器：`cpr.session-isolator-0.2.0-x86_64-unknown-linux-gnu.tar.gz`
-   - Linux ARM64 / Docker 容器：`cpr.session-isolator-0.2.0-aarch64-unknown-linux-gnu.tar.gz`
-   - macOS Apple Silicon：`cpr.session-isolator-0.2.0-aarch64-apple-darwin.tar.gz`
+   - Linux x86_64 / Docker 容器：`cpr.session-isolator-0.2.1-x86_64-unknown-linux-gnu.tar.gz`
+   - Linux ARM64 / Docker 容器：`cpr.session-isolator-0.2.1-aarch64-unknown-linux-gnu.tar.gz`
+   - macOS Apple Silicon：`cpr.session-isolator-0.2.1-aarch64-apple-darwin.tar.gz`
 2. 打开 CPR 管理后台 -> **插件管理** -> **本地上传插件包**，选择 `.tar.gz` 完成校验与启用。
 
 ---

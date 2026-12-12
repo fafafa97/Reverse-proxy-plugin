@@ -3,7 +3,9 @@
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
-        middleware::{MiddlewareBodyFrame, MiddlewareBodyFraming, MiddlewareHeader},
+        middleware::{
+            MiddlewareBodyFrame, MiddlewareBodyFraming, MiddlewareHeader, MiddlewareTransport,
+        },
         policy::{RetryDecision, RetryDecisionRequest},
     },
     client::{
@@ -69,8 +71,22 @@ pub async fn compact_guard(call: HttpCall) -> Result<HttpResponse, PluginFault> 
     compact_guard_with_policy(call, CompactPolicy::Reject, true).await
 }
 
+/// Select the wire framing required by `codex-proxy-rs` host (`framing_for_response`)
+/// for direct non-2xx responses: WebSocket expects `JsonDocument`, while HTTP and internal
+/// transports strictly require `RawBytes` (preserving our `content-type: application/json`).
+#[must_use]
+pub const fn error_response_framing(transport: MiddlewareTransport) -> MiddlewareBodyFraming {
+    match transport {
+        MiddlewareTransport::WebSocket => MiddlewareBodyFraming::JsonDocument,
+        MiddlewareTransport::HttpJson
+        | MiddlewareTransport::HttpSse
+        | MiddlewareTransport::Internal => MiddlewareBodyFraming::RawBytes,
+    }
+}
+
 fn direct_conflict(
     protocol: String,
+    transport: MiddlewareTransport,
     code: &str,
     reason: &str,
     message: &str,
@@ -91,7 +107,7 @@ fn direct_conflict(
             value: b"application/json".to_vec(),
         }],
         MiddlewareBody::from_frames(
-            MiddlewareBodyFraming::JsonDocument,
+            error_response_framing(transport),
             vec![MiddlewareBodyFrame::new(
                 error.to_string().into_bytes(),
                 true,
@@ -102,9 +118,15 @@ fn direct_conflict(
 
 /// Build a direct HTTP 409 Conflict `MiddlewareResponse` without calling downstream `next`.
 #[must_use]
-pub fn conflict_response(protocol: String, reason: &str, message: &str) -> MiddlewareResponse {
+pub fn conflict_response(
+    protocol: String,
+    transport: MiddlewareTransport,
+    reason: &str,
+    message: &str,
+) -> MiddlewareResponse {
     direct_conflict(
         protocol,
+        transport,
         "history_required_for_account_switch",
         reason,
         message,
@@ -113,9 +135,14 @@ pub fn conflict_response(protocol: String, reason: &str, message: &str) -> Middl
 
 /// Build a direct HTTP 409 Conflict `MiddlewareResponse` for unregistered foreign sessions.
 #[must_use]
-pub fn foreign_session_response(protocol: String, message: &str) -> MiddlewareResponse {
+pub fn foreign_session_response(
+    protocol: String,
+    transport: MiddlewareTransport,
+    message: &str,
+) -> MiddlewareResponse {
     direct_conflict(
         protocol,
+        transport,
         "foreign_session_rejected",
         "foreign_session_not_registered",
         message,
@@ -125,9 +152,13 @@ pub fn foreign_session_response(protocol: String, message: &str) -> MiddlewareRe
 /// Build a direct HTTP 409 Conflict `MiddlewareResponse` for semantic compaction requests
 /// (`compaction_trigger` or `turn_metadata.request_kind == "compaction"`).
 #[must_use]
-pub fn compact_conflict_response(protocol: String) -> MiddlewareResponse {
+pub fn compact_conflict_response(
+    protocol: String,
+    transport: MiddlewareTransport,
+) -> MiddlewareResponse {
     direct_conflict(
         protocol,
+        transport,
         "compact_endpoint_isolated",
         "compaction_requires_owner",
         COMPACT_ERROR_MESSAGE,
@@ -161,8 +192,10 @@ pub fn reject_unverified_attempt(call: RequestCall) -> MiddlewareResponse {
                 .map_or("owner_confirmation_required", |error| error.code()),
         }
     };
+    let transport = call.request.head.transport;
     conflict_response(
         call.request.head.protocol,
+        transport,
         reason,
         "Session ownership could not be verified; request not forwarded.",
     )
